@@ -24,7 +24,6 @@ from .constants import (
     BROWSER_TYPE,
     CARD_CONTENT_RE,
     COOKIE_1PSID,
-    COOKIE_1PSIDTS,
     DEFAULT_LANGUAGE,
     DEFAULT_METADATA,
     DEFAULT_PUSH_ID,
@@ -90,19 +89,51 @@ from .utils import (
     upload_file,
 )
 
+# Cookies a Cookie header scopes to Gemini itself. Sent to the media download host
+# (lh3.google.com), they turn the download into a 403. OSID/__Secure-OSID are host-only;
+# COMPASS is scoped to the gemini.google.com subtree.
+_GEMINI_COOKIE_DOMAINS = {
+    "OSID": "gemini.google.com",
+    "__Secure-OSID": "gemini.google.com",
+    "COMPASS": ".gemini.google.com",
+}
+
+
+def _cookie_domain(name: str) -> str:
+    """The domain a cookie from a Cookie header belongs to."""
+    return _GEMINI_COOKIE_DOMAINS.get(name, ".google.com")
+
+
+def _cookie_jar(cookies: Cookies | dict[str, str] | str) -> Cookies:
+    """Build a domain-accurate jar from a Cookie header, a mapping, or an existing jar."""
+    if isinstance(cookies, Cookies):
+        return cookies
+
+    if isinstance(cookies, str):
+        pairs = (pair.strip().partition("=") for pair in cookies.split(";"))
+    else:
+        pairs = ((name, "=", value) for name, value in cookies.items())
+
+    jar = Cookies()
+    for name, separator, value in pairs:
+        if separator and name:
+            jar.set(name, value, domain=_cookie_domain(name), path="/", secure=True)
+    return jar
+
 
 class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
     """Async requests client interface for gemini.google.com.
 
-    `secure_1psid` must be provided unless the optional dependency `browser-cookie3` is installed, and
-    you have logged in to google.com in your local browser.
+    Pass the `Cookie` request header of a signed-in `gemini.google.com` session as `cookies`.
+    Since about 2026-11-19 Google no longer accepts a session that carries only
+    `__Secure-1PSID` and `__Secure-1PSIDTS`.
 
     Parameters
     ----------
-    secure_1psid: `str`, optional
-        __Secure-1PSID cookie value.
-    secure_1psidts: `str`, optional
-        __Secure-1PSIDTS cookie value, some Google accounts don't require this value, provide only if it's in the cookie list.
+    cookies: `Cookies | dict | str`, optional
+        A complete, domain-accurate cookie jar, a `{name: value}` mapping, or the raw `Cookie`
+        request header. The `__Secure-1PSID` in it identifies the account and its cache entry.
+        Omit it to run as a guest.
     proxy: `str`, optional
         Proxy URL.
     kwargs: `dict`, optional
@@ -122,6 +153,7 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
         "_cookie_source",
         "_cookies",
         "_gems",  # From GemMixin
+        "_initializing",
         "_lock",
         "_model_registry",
         "_quotas",
@@ -155,11 +187,24 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
 
     def __init__(
         self,
-        secure_1psid: str | None = None,
-        secure_1psidts: str | None = None,
+        cookies: Cookies | dict[str, str] | str | None = None,
         proxy: str | None = None,
         **kwargs,
     ):
+        """Initialize the client.
+
+        Parameters
+        ----------
+        cookies: `Cookies | dict | str`, optional
+            A complete, domain-accurate cookie jar, a `{name: value}` mapping, or the raw
+            `Cookie` request header. The `__Secure-1PSID` in it identifies the account and
+            its cache entry. Omit it to run as a guest.
+        proxy: `str`, optional
+            Proxy URL.
+        kwargs: `dict`, optional
+            Additional arguments passed to the HTTP client.
+
+        """
         super().__init__()
         self.proxy = proxy
         self.client: AsyncSession | None = None
@@ -183,21 +228,21 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
         self.last_activity_time: float = 0
         self.activity_task: Task | None = None
         self._running: bool = False
+        self._initializing: bool = False
         self._cookies = Cookies()
         self._cookie_source: str = ""
-        self._sessionid = str(uuid.uuid4()).upper()
+        self._sessionid: str = str(uuid.uuid4()).upper()
         self._reqid: int = random.randint(10000, 99999)
         self._model_registry: dict[str, AvailableModel] = {}
         self._lock = asyncio.Lock()
         self._quotas: dict[str, dict] = {}
         self._usage_info: dict[str, Any] = {}
         self.kwargs = kwargs
-        self._base_psid: str | None = secure_1psid
+        self._base_psid: str | None = None
 
-        if secure_1psid:
-            self._cookies.set(COOKIE_1PSID, secure_1psid, domain=".google.com", secure=True)
-            if secure_1psidts:
-                self._cookies.set(COOKIE_1PSIDTS, secure_1psidts, domain=".google.com", secure=True)
+        if cookies:
+            self.cookies = _cookie_jar(cookies)
+            self._base_psid = extract_cookie_value(self._cookies, COOKIE_1PSID)
 
     @property
     def quotas(self) -> dict[str, dict]:
@@ -265,6 +310,7 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
         watchdog_timeout: float = 120,
         impersonate: BrowserTypeLiteral = BROWSER_TYPE,
         verbose: bool = False,
+        language: str | None = None,
     ) -> None:
         """Get SNlM0e value as access token. Without this token posting will fail with 400 bad request.
 
@@ -290,12 +336,17 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
             Firefox usually gets a "Stream suspended" error.
         verbose: `bool`, optional
             If `True`, will print more infomation in logs.
+        language: `str`, optional
+            Override the account's language, which Gemini uses to name models and to answer.
+            A signed-in full cookie set makes Gemini answer in the account's language, so
+            `"en"` keeps model names stable for callers that address them in English.
 
         """
         async with self._lock:
             if self._running:
                 return
 
+            self._initializing = True
             try:
                 self.verbose = verbose
                 self.watchdog_timeout = watchdog_timeout
@@ -317,9 +368,8 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                 self.access_token = init_session.access_token
                 self.build_label = init_session.build_label
                 self.session_id = init_session.session_id
-                self.language = init_session.language or DEFAULT_LANGUAGE
+                self.language = language or init_session.language or DEFAULT_LANGUAGE
                 self.push_id = init_session.push_id or DEFAULT_PUSH_ID
-                self._running = True
                 self._sessionid = str(uuid.uuid4()).upper()
                 self._reqid = random.randint(10000, 99999)
 
@@ -333,6 +383,7 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                 self.refresh_interval = refresh_interval
 
                 await self._init_rpc()
+                self._running = True
 
                 if self.refresh_task:
                     self.refresh_task.cancel()
@@ -353,6 +404,8 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                 self._running = False
                 await self.close()
                 raise
+            finally:
+                self._initializing = False
 
     async def close(self, delay: float = 0) -> None:
         """Close the client and save cookies.
@@ -553,7 +606,7 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
             [
                 RPCData(
                     rpcid=GRPC.GET_USER_STATUS,
-                    payload="[]",
+                    payload="[1]",
                 )
             ]
         )
@@ -945,7 +998,7 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
         if not self._check_account_status():
             return
 
-        await self._batch_execute(
+        response = await self._batch_execute(
             [
                 RPCData(
                     rpcid=GRPC.READ_USER_PREFERENCES,
@@ -953,6 +1006,9 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                 )
             ]
         )
+        # The heartbeat's answer was ignored, so a refused one left a dead session looking
+        # available. Read it, as a refused answer to any other request already is.
+        list(self._parse_rpc_results(response.text, GRPC.READ_USER_PREFERENCES))
 
     def list_models(self) -> list[AvailableModel] | None:
         """List all available models for the current account.
@@ -2363,6 +2419,10 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                 "The request timed out while waiting for Gemini to respond. This often happens with very long prompts "
                 "or complex file analysis. Try increasing the 'timeout' value when initializing GeminiClient."
             ) from None
+
+        # During init, fail instead of closing: the retry would re-enter init() and deadlock.
+        if self._initializing:
+            close_on_error = False
 
         if response.status_code != 200:
             if close_on_error:
