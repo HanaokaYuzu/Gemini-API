@@ -45,7 +45,7 @@ CARD_CONTENT_RE = re.compile(r"^https?://googleusercontent\.com/card_content/\d+
 # Placeholder links Gemini leaves in reply text where a rendered attachment belongs. The
 # path can carry several segments - a web image search returns
 # `image_collection/image_retrieval/<id>` - which a single-segment pattern left behind.
-ARTIFACTS_RE = re.compile(r"https?://googleusercontent\.com/(?:\w+/)+\d+\n*")
+ARTIFACTS_RE = re.compile(r"https?://googleusercontent\.com/(?:\w+/)+\d+(?:_\d+)*\n*")
 MODEL_PREFIX_RE = re.compile(r"^gemini-(?:\d+(?:\.\d+)?-)?")
 DEFAULT_METADATA = ["", "", "", None, None, None, None, None, None, ""]
 

@@ -144,31 +144,34 @@ def _persist_cookies(cookies_json_path, original, client_cookies, verbose=False)
 
 
 def _build_client(args):
-    json_cookies = {}
+    cookies: dict[str, str] = {}
     if args.cookies_json:
-        json_cookies, _ = _load_cookies_with_meta(args.cookies_json)
+        cookies, _ = _load_cookies_with_meta(args.cookies_json)
 
-    psid = json_cookies.get("__Secure-1PSID") or os.getenv("GEMINI_SECURE_1PSID")
-    psidts = json_cookies.get("__Secure-1PSIDTS") or os.getenv("GEMINI_SECURE_1PSIDTS")
+    psid = cookies.get("__Secure-1PSID") or os.getenv("GEMINI_SECURE_1PSID")
+    psidts = cookies.get("__Secure-1PSIDTS") or os.getenv("GEMINI_SECURE_1PSIDTS")
 
     if not psid:
         raise SystemExit("Missing __Secure-1PSID. Export from browser via --cookies-json.")
     if not psidts:
         logger.warning("__Secure-1PSIDTS not found.")
 
-    extra = {
-        k: v for k, v in json_cookies.items() if k not in {"__Secure-1PSID", "__Secure-1PSIDTS"}
-    }
+    cookies.setdefault("__Secure-1PSID", psid)
+    if psidts:
+        cookies.setdefault("__Secure-1PSIDTS", psidts)
+    if set(cookies) <= {"__Secure-1PSID", "__Secure-1PSIDTS"}:
+        logger.warning(
+            "Only __Secure-1PSID/__Secure-1PSIDTS were provided; Google now requires the full "
+            "Cookie header of a signed-in request."
+        )
 
     client = GeminiClient(
-        secure_1psid=psid,
-        secure_1psidts=psidts or "",
-        cookies=extra or None,
+        cookies=cookies,
         proxy=args.proxy,
         account_index=args.account_index,
         verify=not args.skip_verify,
     )
-    return client, json_cookies
+    return client, cookies
 
 
 async def _init_client(args):

@@ -302,6 +302,13 @@ def running(retry: int = 0) -> Callable:
 
             @functools.wraps(func)
             async def asyncgen_wrapper(client, *args, **kwargs):
+                # init() holds the client's lock while it runs its first RPCs. Retrying one of
+                # them here would call init() again and wait on that lock forever (#381).
+                if getattr(client, "_initializing", False):
+                    async for item in func(client, *args, **kwargs):
+                        yield item
+                    return
+
                 for attempt in range(retry + 1):
                     has_yielded = False
                     try:
@@ -336,6 +343,10 @@ def running(retry: int = 0) -> Callable:
 
         @functools.wraps(func)
         async def async_wrapper(client, *args, **kwargs):
+            # See asyncgen_wrapper: re-entering init() while it holds the lock deadlocks.
+            if getattr(client, "_initializing", False):
+                return await func(client, *args, **kwargs)
+
             for attempt in range(retry + 1):
                 try:
                     await _init_client(client)

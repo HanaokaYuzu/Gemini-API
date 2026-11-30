@@ -2,6 +2,7 @@ import re
 import time
 from pathlib import Path
 from typing import NamedTuple
+from urllib.parse import urlparse
 
 import orjson as json
 from curl_cffi import CurlFollow, CurlHttpVersion
@@ -244,6 +245,15 @@ def _extract_payload(
     )
 
 
+def _is_gemini_response(response: Response) -> bool:
+    """Whether an init response is Gemini's, not the sign-in page it redirects to.
+
+    The sign-in page carries the same init values, so accepting it yields a token that every
+    later request answers with 400.
+    """
+    return urlparse(str(response.url)).hostname == "gemini.google.com"
+
+
 async def get_access_token(
     base_cookies: dict | Cookies,
     proxy: str | None = None,
@@ -451,6 +461,13 @@ async def get_access_token(
                         is_transient=is_transient_network_error,
                         on_retry=_on_retry,
                     )
+                    if not _is_gemini_response(response):
+                        if verbose:
+                            logger.debug(
+                                f"Init attempt ({attempts}) from {group_name} was redirected to "
+                                f"{response.url} (sign-in page); skipping it."
+                            )
+                        continue
                     if payload := _extract_payload(response):
                         access_token = payload[0]
                         # For authenticated candidate groups, require a valid access token.
