@@ -10,6 +10,12 @@ from loguru import logger
 STREAMING_FLAG_INDEX = 7
 GEM_FLAG_INDEX = 19
 TEMPORARY_CHAT_FLAG_INDEX = 45
+TOOL_FLAG_INDEX = 49
+
+# Field 49 values the web app sends for a model number when no other tool is requested.
+# Without it, 4 Neon (3) and 4 Carbon (8) answer without Google Search ("I'm just a language
+# model") or stall before the first output.
+MODEL_TOOL_FLAGS: dict[int, int] = {3: 40, 8: 40}
 
 
 class Field(IntEnum):

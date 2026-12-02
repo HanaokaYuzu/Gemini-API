@@ -34,8 +34,10 @@ from .constants import (
     GRPC,
     MODEL_HEADER_KEY,
     MODEL_PREFIX_RE,
+    MODEL_TOOL_FLAGS,
     STREAMING_FLAG_INDEX,
     TEMPORARY_CHAT_FLAG_INDEX,
+    TOOL_FLAG_INDEX,
     AccountStatus,
     Endpoint,
     ErrorCode,
@@ -1504,7 +1506,7 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                 if temporary:
                     inner_req_list[TEMPORARY_CHAT_FLAG_INDEX] = 1
                 if deep_research:
-                    inner_req_list[49] = 1
+                    inner_req_list[TOOL_FLAG_INDEX] = 1
                 inner_req_list[53] = 0
                 if deep_research:
                     inner_req_list[54] = [[[[[1]]]]]
@@ -1527,6 +1529,9 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                     model_header.append(2 if extended_thinking else 1)
                     model_header.append(self._sessionid)
                     model_headers[MODEL_HEADER_KEY] = json.dumps(model_header).decode("utf-8")
+
+                if inner_req_list[TOOL_FLAG_INDEX] is None:
+                    inner_req_list[TOOL_FLAG_INDEX] = MODEL_TOOL_FLAGS.get(inner_req_list[79])
 
                 request_headers = {
                     **Headers.GEMINI.value,
