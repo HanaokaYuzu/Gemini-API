@@ -3,7 +3,6 @@ import time
 from pathlib import Path
 from typing import NamedTuple
 
-import orjson as json
 from curl_cffi import CurlFollow, CurlHttpVersion
 from curl_cffi.curl import CurlError
 from curl_cffi.requests import AsyncSession, BrowserTypeLiteral, Cookies, Response
@@ -17,6 +16,7 @@ from curl_cffi.requests.exceptions import (
     Timeout as CurlTimeout,
 )
 
+from gemini_webapi import _json as json
 from gemini_webapi.constants import (
     BROWSER_TYPE,
     COOKIE_1PSID,

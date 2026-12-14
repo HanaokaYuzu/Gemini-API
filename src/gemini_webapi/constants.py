@@ -2,10 +2,11 @@ import re
 from enum import Enum, IntEnum, StrEnum
 from functools import cache
 
-import orjson as json
 from curl_cffi import CurlHttpVersion
 from curl_cffi.requests import BrowserTypeLiteral
 from loguru import logger
+
+from gemini_webapi import _json as json
 
 STREAMING_FLAG_INDEX = 7
 GEM_FLAG_INDEX = 19

@@ -4,7 +4,7 @@ import re
 import reprlib
 from typing import Any
 
-import orjson as json
+from gemini_webapi import _json as json
 
 from .logger import logger
 

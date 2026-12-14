@@ -14,9 +14,10 @@ from pathlib import Path
 from textwrap import shorten
 from typing import Any, Optional
 
-import orjson as json
 from curl_cffi.requests import AsyncSession, BrowserTypeLiteral, Cookies, Response
 from curl_cffi.requests.exceptions import ReadTimeout
+
+from gemini_webapi import _json as json
 
 from .components import ChatMixin, GemMixin, ResearchMixin
 from .constants import (
@@ -1526,7 +1527,7 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                         inner_req_list[79] = model_number
                     model_header.append(2 if extended_thinking else 1)
                     model_header.append(self._sessionid)
-                    model_headers[MODEL_HEADER_KEY] = json.dumps(model_header).decode("utf-8")
+                    model_headers[MODEL_HEADER_KEY] = json.dumps(model_header)
 
                 request_headers = {
                     **Headers.GEMINI.value,
@@ -1540,9 +1541,9 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                     "f.req": json.dumps(
                         [
                             None,
-                            json.dumps(inner_req_list).decode("utf-8"),
+                            json.dumps(inner_req_list),
                         ]
-                    ).decode("utf-8"),
+                    ),
                 }
 
                 async with self._live_client.stream(
@@ -2275,7 +2276,7 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                 [
                     RPCData(
                         rpcid=GRPC.DOWNLOAD_GENERATED_IMAGE,
-                        payload=json.dumps(payload).decode("utf-8"),
+                        payload=json.dumps(payload),
                     ),
                 ]
             )
@@ -2333,7 +2334,7 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
             batch_exec_headers = Headers.BATCH_EXEC.value.copy()
             batch_exec_header = json.loads(batch_exec_headers[MODEL_HEADER_KEY])
             batch_exec_header.append(self._sessionid)
-            batch_exec_headers[MODEL_HEADER_KEY] = json.dumps(batch_exec_header).decode("utf-8")
+            batch_exec_headers[MODEL_HEADER_KEY] = json.dumps(batch_exec_header)
 
             request_headers = {
                 **Headers.GEMINI.value,
@@ -2347,9 +2348,7 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                 headers=request_headers,
                 data={
                     "at": self.access_token or "",  # Guest sessions have no SNlM0e token
-                    "f.req": json.dumps([[payload.serialize() for payload in payloads]]).decode(
-                        "utf-8"
-                    ),
+                    "f.req": json.dumps([[payload.serialize() for payload in payloads]]),
                 },
                 **kwargs,
             )

@@ -1,8 +1,7 @@
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
-import orjson as json
-
+from gemini_webapi import _json as json
 from gemini_webapi.constants import GRPC, Field
 from gemini_webapi.types import (
     Candidate,
@@ -62,7 +61,7 @@ class ChatMixin:
             [
                 RPCData(
                     rpcid=GRPC.LIST_CONVERSATIONS,
-                    payload=json.dumps([recent, None, [1, None, 1]]).decode("utf-8"),
+                    payload=json.dumps([recent, None, [1, None, 1]]),
                 ),
             ]
         )
@@ -70,7 +69,7 @@ class ChatMixin:
             [
                 RPCData(
                     rpcid=GRPC.LIST_CONVERSATIONS,
-                    payload=json.dumps([recent, None, [0, None, 1]]).decode("utf-8"),
+                    payload=json.dumps([recent, None, [0, None, 1]]),
                 ),
             ]
         )
@@ -148,9 +147,7 @@ class ChatMixin:
                 [
                     RPCData(
                         rpcid=GRPC.LIST_CONVERSATION_TURNS,
-                        payload=json.dumps([cid, limit, None, 1, [1], [4], None, 1]).decode(
-                            "utf-8"
-                        ),
+                        payload=json.dumps([cid, limit, None, 1, [1], [4], None, 1]),
                     ),
                 ]
             )
@@ -346,7 +343,7 @@ class ChatMixin:
             [
                 RPCData(
                     rpcid=GRPC.DELETE_CONVERSATION,
-                    payload=json.dumps([cid]).decode("utf-8"),
+                    payload=json.dumps([cid]),
                 ),
             ]
         )
@@ -354,7 +351,7 @@ class ChatMixin:
             [
                 RPCData(
                     rpcid=GRPC.GET_TASKS_IN_CONVERSATION,
-                    payload=json.dumps([cid, [1, None, 0, 1]]).decode("utf-8"),
+                    payload=json.dumps([cid, [1, None, 0, 1]]),
                 ),
             ]
         )
