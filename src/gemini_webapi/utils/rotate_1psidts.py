@@ -5,9 +5,9 @@ import tempfile
 import time
 from pathlib import Path
 
-import orjson as json
 from curl_cffi.requests import AsyncSession, Cookies
 
+from gemini_webapi import _json as json
 from gemini_webapi.constants import (
     COOKIE_1PSID,
     COOKIE_1PSIDTS,
@@ -75,7 +75,7 @@ def migrate_legacy_cache(
             return None
 
         hashed_path.parent.mkdir(parents=True, exist_ok=True)
-        hashed_path.write_bytes(json.dumps(cache_data))
+        hashed_path.write_text(json.dumps(cache_data), encoding="utf-8")
         with contextlib.suppress(OSError):
             hashed_path.chmod(0o600)
         with contextlib.suppress(OSError):
@@ -289,7 +289,7 @@ def save_cookies(
         }
         encoded = json.dumps(cache_data)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(encoded)
+        path.write_text(encoded, encoding="utf-8")
         with contextlib.suppress(OSError):
             path.chmod(0o600)  # Restrict cookie cache to owner read/write only
 
@@ -310,7 +310,7 @@ def save_cookies(
                     else:
                         alias_path.hardlink_to(path)
                 except (OSError, NotImplementedError):
-                    alias_path.write_bytes(encoded)
+                    alias_path.write_text(encoded, encoding="utf-8")
                 with contextlib.suppress(OSError):
                     alias_path.chmod(0o600)
                 if verbose:

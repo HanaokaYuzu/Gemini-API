@@ -1,8 +1,7 @@
 import itertools
 from typing import TYPE_CHECKING
 
-import orjson as json
-
+from gemini_webapi import _json as json
 from gemini_webapi.constants import GRPC
 from gemini_webapi.exceptions import APIError
 from gemini_webapi.types import Gem, GemJar, RPCData
@@ -204,7 +203,7 @@ class GemMixin:
                                 [],
                             ]
                         ]
-                    ).decode("utf-8"),
+                    ),
                 )
             ]
         )
@@ -286,7 +285,7 @@ class GemMixin:
                                 0,
                             ],
                         ]
-                    ).decode("utf-8"),
+                    ),
                 )
             ]
         )
@@ -313,6 +312,6 @@ class GemMixin:
         gem_id = gem.id if isinstance(gem, Gem) else gem
 
         await self._batch_execute(
-            [RPCData(rpcid=GRPC.DELETE_BOT, payload=json.dumps([gem_id]).decode("utf-8"))],
+            [RPCData(rpcid=GRPC.DELETE_BOT, payload=json.dumps([gem_id]))],
             **kwargs,
         )

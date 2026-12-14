@@ -2,9 +2,9 @@ import contextlib
 import re
 from typing import Any
 
-import orjson as json
 from pydantic import BaseModel
 
+from gemini_webapi import _json as json
 from gemini_webapi.constants import GRPC, MODEL_HEADER_KEY, build_model_header
 from gemini_webapi.utils.parsing import extract_json_from_response, get_nested_value
 
