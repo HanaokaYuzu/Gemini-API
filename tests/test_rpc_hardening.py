@@ -7,6 +7,7 @@ the domain-accurate cookie jar, and the session cookies kept in the cache.
 
 import asyncio
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -15,11 +16,36 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from curl_cffi.requests import AsyncSession, Cookies, Response
 
 from gemini_webapi import GeminiClient
-from gemini_webapi.constants import ARTIFACTS_RE, GRPC, AccountStatus
+from gemini_webapi.constants import (
+    ARTIFACTS_RE,
+    BROWSER_COOKIE_CACHE_KEY,
+    GRPC,
+    AccountStatus,
+    Endpoint,
+)
 from gemini_webapi.exceptions import APIError
+from gemini_webapi.types import ChatInfo
+from gemini_webapi.utils.botguard import (
+    BotGuardProvider,
+    _normalize_node_path,
+    impersonated_user_agent,
+)
 from gemini_webapi.utils.decorators import running
-from gemini_webapi.utils.get_access_token import InitSession, _is_gemini_response
-from gemini_webapi.utils.rotate_1psidts import extract_cookie_value, save_cookies
+from gemini_webapi.utils.get_access_token import (
+    InitSession,
+    _extract_payload,
+    _is_gemini_response,
+    _jar_from_browser_cookies,
+    _load_cached_jar,
+    get_access_token,
+)
+from gemini_webapi.utils.rotate_1psidts import (
+    extract_cookie_value,
+    get_cookies_cache_path,
+    rotate_1psidts,
+    save_cookies,
+)
+from gemini_webapi.utils.upload_file import _sanitize_filename, _sniff_extension
 
 
 def _response(url: str = "https://gemini.google.com/app", text: str = "") -> MagicMock:
@@ -50,8 +76,17 @@ def _init_session(language: str = "vi") -> InitSession:
         session_id="session",
         language=language,
         push_id="push",
+        server_token="server-token",
+        api_key="api-key",
+        client_pctx="pctx",
+        skill_push_id="feeds/skill",
+        model_slugs=["gemini-hydrogen"],
+        w3yyqf="100993285818414993121",
+        process_session_base_url="https://geminiweb-pa.clients6.google.com",
         client=session,
         cookie_source="Base Cookies",
+        base_psid="psid",
+        cache_key=None,
     )
 
 
@@ -67,6 +102,245 @@ class TestProtocolHardening(unittest.IsolatedAsyncioTestCase):
         assert payloads[0].rpcid == GRPC.GET_USER_STATUS
         assert payloads[0].payload == "[1]"
 
+    async def test_recent_chats_and_read_chat_use_live_payloads(self):
+        client = GeminiClient()
+        recent_response = _response(
+            text=json.dumps([[None, GRPC.LIST_CONVERSATIONS, "[null,null,[]]"]])
+        )
+        with patch.object(
+            GeminiClient,
+            "_batch_execute",
+            AsyncMock(return_value=recent_response),
+        ) as batch:
+            await client._fetch_recent_chats()
+
+        recent_payload = json.loads(batch.call_args.args[0][0].payload)
+        assert recent_payload == [26, None, [None, None, 1, None, None, None, None, None, None, 1]]
+
+        read_response = _response(text=json.dumps([[None, GRPC.LIST_CONVERSATION_TURNS, "[]"]]))
+        with patch.object(
+            GeminiClient,
+            "_batch_execute",
+            AsyncMock(return_value=read_response),
+        ) as batch:
+            await client.read_chat("c_abc")
+
+        read_payload = json.loads(batch.call_args.args[0][0].payload)
+        assert read_payload == ["c_abc", 10, None, 1, [0], [4, 12], None, 1]
+
+    async def test_read_chat_restores_deep_research_plan(self):
+        plan_payload = [
+            "Research title",
+            [["1", "Step one", "Do something"]],
+            "5 minutes",
+            ["Start research"],
+            ["https://example.com/confirm"],
+            ["Modify plan"],
+        ]
+        rich = [None] * 7 + [[], {"56": plan_payload}]
+        candidate = [
+            "rc_plan",
+            ["Plan response"],
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            [2],
+            "en",
+            None,
+            None,
+            rich,
+        ]
+        turn = [
+            ["c_plan", "r_plan"],
+            None,
+            [
+                ["Make a research plan", None, None, None, [[]]],
+                2,
+                None,
+                1,
+                "8c46e95b1a07cecc",
+                None,
+                None,
+                None,
+                False,
+                None,
+                [],
+            ],
+            [[candidate]],
+        ]
+        response = _response(
+            text=json.dumps(
+                [["wrb.fr", GRPC.LIST_CONVERSATION_TURNS, json.dumps([[turn], None, None])]]
+            )
+        )
+        client = GeminiClient()
+        with patch.object(GeminiClient, "_batch_execute", AsyncMock(return_value=response)):
+            history = await client.read_chat("c_plan")
+
+        assert history is not None
+        model_output = history.turns[0].model_output
+        assert model_output is not None
+        plan = model_output.candidates[0].deep_research_plan
+        assert plan is not None
+        assert plan.title == "Research title"
+        assert plan.steps == ["Step one: Do something"]
+        assert plan.eta_text == "5 minutes"
+        assert plan.confirm_prompt == "Start research"
+        assert plan.confirmation_url == "https://example.com/confirm"
+        assert plan.modify_prompt == "Modify plan"
+        assert plan.metadata == ["c_plan", "r_plan"]
+        assert plan.cid == "c_plan"
+
+    async def test_read_chat_returns_none_while_candidate_is_still_generating(self):
+        candidate = [
+            "rc_wait",
+            [""],
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            [1],
+            "en",
+            None,
+            None,
+            [None] * 7 + [[]],
+        ]
+        turn = [
+            ["c_wait", "r_wait"],
+            None,
+            [
+                ["Create a plan", None, None, None, [[]]],
+                2,
+                None,
+                1,
+                "8c46e95b1a07cecc",
+                None,
+                None,
+                None,
+                False,
+                None,
+                [],
+            ],
+            [[candidate]],
+        ]
+        response = _response(
+            text=json.dumps(
+                [["wrb.fr", GRPC.LIST_CONVERSATION_TURNS, json.dumps([[turn], None, None])]]
+            )
+        )
+        client = GeminiClient()
+        with patch.object(GeminiClient, "_batch_execute", AsyncMock(return_value=response)):
+            history = await client.read_chat("c_wait")
+
+        assert history is None
+
+    async def test_read_chat_raises_server_error(self):
+        response = _response(
+            text=json.dumps(
+                [
+                    [
+                        "wrb.fr",
+                        GRPC.LIST_CONVERSATION_TURNS,
+                        None,
+                        None,
+                        None,
+                        [
+                            5,
+                            None,
+                            [
+                                [
+                                    "type.googleapis.com/assistant.boq.bard.application.BardErrorInfo",
+                                    [1167, None, "Unable to load conversation. (1167)"],
+                                ]
+                            ],
+                        ],
+                        "generic",
+                    ]
+                ]
+            )
+        )
+        client = GeminiClient()
+        error: APIError | None = None
+        with patch.object(GeminiClient, "_batch_execute", AsyncMock(return_value=response)):
+            try:
+                await client.read_chat("c_missing")
+            except APIError as e:
+                error = e
+        assert error is not None
+        assert "Unable to load conversation. (1167)" in str(error)
+
+    async def test_read_chat_propagates_transport_errors(self):
+        client = GeminiClient()
+        error: APIError | None = None
+        with patch.object(
+            GeminiClient,
+            "_batch_execute",
+            AsyncMock(side_effect=APIError("network down")),
+        ):
+            try:
+                await client.read_chat("c_error")
+            except APIError as e:
+                error = e
+        assert error is not None
+        assert "network down" in str(error)
+
+    async def test_read_chat_reject_code_marks_unauthenticated(self):
+        client = GeminiClient()
+        response = _response(
+            text=json.dumps([[None, GRPC.LIST_CONVERSATION_TURNS, None, None, None, [7]]])
+        )
+        error: APIError | None = None
+        with patch.object(GeminiClient, "_batch_execute", AsyncMock(return_value=response)):
+            try:
+                await client.read_chat("c_denied")
+            except APIError as e:
+                error = e
+        assert error is not None
+        assert "Permission denied" in str(error)
+        assert client.account_status == AccountStatus.UNAUTHENTICATED
+
+    async def test_delete_chat_checks_rpc_and_updates_cached_list(self):
+        client = GeminiClient()
+        client._recent_chats = [
+            ChatInfo(cid="c_keep", title="Keep", timestamp=1.0),
+            ChatInfo(cid="c_drop", title="Drop", timestamp=2.0),
+        ]
+        delete_response = _response(text=json.dumps([["wrb.fr", GRPC.DELETE_CONVERSATION, "[]"]]))
+        tasks_response = _response(
+            text=json.dumps([["wrb.fr", GRPC.GET_TASKS_IN_CONVERSATION, "[]"]])
+        )
+        batch = AsyncMock(side_effect=[delete_response, tasks_response])
+        with patch.object(GeminiClient, "_batch_execute", batch):
+            await client.delete_chat("c_drop")
+
+        assert [chat.cid for chat in client.list_chats() or []] == ["c_keep"]
+        calls = batch.await_args_list
+        assert json.loads(calls[0].args[0][0].payload) == ["c_drop"]
+        assert json.loads(calls[1].args[0][0].payload) == ["c_drop", [1, None, 0, 1]]
+
+    async def test_delete_chat_raises_when_rpc_rejected(self):
+        client = GeminiClient()
+        client._recent_chats = [ChatInfo(cid="c_keep", title="Keep", timestamp=1.0)]
+        response = _response(
+            text=json.dumps([[None, GRPC.DELETE_CONVERSATION, None, None, None, [7]]])
+        )
+        batch = AsyncMock(return_value=response)
+        with patch.object(GeminiClient, "_batch_execute", batch):
+            try:
+                await client.delete_chat("c_keep")
+            except APIError:
+                pass
+            else:
+                self.fail("delete_chat did not raise APIError")
+
+        assert [chat.cid for chat in client.list_chats() or []] == ["c_keep"]
+        assert batch.await_count == 1
+
     async def test_sync_activity_reads_the_heartbeat_refusal(self):
         client = GeminiClient()
         assert client.account_status == AccountStatus.AVAILABLE
@@ -81,6 +355,27 @@ class TestProtocolHardening(unittest.IsolatedAsyncioTestCase):
 
 
 class TestSignInGuard(unittest.TestCase):
+    def test_init_payload_extracts_escaped_skill_push_id_and_pctx(self):
+        text = (
+            '"SNlM0e":"token" '
+            r"\"Ylro7b\":\"CgcSBWjK7pYx\" "
+            r"\"45785737\":\"feeds/or3baakvdgsg4i\" "
+            '"W3Yyqf":"100993285818414993121" '
+            '"GK6dn":"https://geminiweb-pa.clients6.google.com"'
+        )
+        payload = _extract_payload(_response(text=text))
+        assert payload is not None
+        assert payload[7] == "CgcSBWjK7pYx"
+        assert payload[8] == "feeds/or3baakvdgsg4i"
+        assert payload[10] == "100993285818414993121"
+        assert payload[11] == "https://geminiweb-pa.clients6.google.com"
+
+    def test_init_payload_decodes_escaped_process_session_base_url(self):
+        text = r'"SNlM0e":"token" \"GK6dn\":\"https:\/\/geminiweb-pa.clients6.google.com\"'
+        payload = _extract_payload(_response(text=text))
+        assert payload is not None
+        assert payload[11] == "https://geminiweb-pa.clients6.google.com"
+
     def test_a_gemini_response_is_accepted(self):
         assert _is_gemini_response(_response("https://gemini.google.com/app"))
 
@@ -114,6 +409,61 @@ class TestCookieJar(unittest.TestCase):
         osid = next(cookie for cookie in client._cookies.jar if cookie.name == "OSID")
         assert osid.domain == "gemini.google.com"
 
+    def test_replacing_cookies_resets_identity_domains_and_removes_old_entries(self):
+        client = GeminiClient(cookies="__Secure-1PSID=old; OSID=old-osid")
+        client._cache_key = BROWSER_COOKIE_CACHE_KEY
+        client.cookies = {"__Secure-1PSID": "new", "OSID": "osid"}
+
+        assert client._base_psid == "new"
+        assert client._cache_key is None
+        assert extract_cookie_value(client._cookies, "__Secure-1PSID") == "new"
+        assert extract_cookie_value(client._cookies, "OSID") == "osid"
+        osid = next(cookie for cookie in client._cookies.jar if cookie.name == "OSID")
+        assert osid.domain == "gemini.google.com"
+        assert len(client._cookies.jar) == 2
+
+    def test_browser_cookie_jar_preserves_full_session_cookies(self):
+        jar = _jar_from_browser_cookies(
+            [
+                {
+                    "name": "__Secure-1PSID",
+                    "value": "psid",
+                    "domain": ".google.com",
+                    "path": "/",
+                },
+                {
+                    "name": "__Secure-1PSIDTS",
+                    "value": "psidts",
+                    "domain": ".google.com",
+                    "path": "/",
+                },
+                {
+                    "name": "SAPISID",
+                    "value": "sapisid",
+                    "domain": ".google.com",
+                    "path": "/",
+                },
+                {
+                    "name": "__Secure-1PAPISID",
+                    "value": "one-papisid",
+                    "domain": ".google.com",
+                    "path": "/",
+                },
+                {
+                    "name": "OSID",
+                    "value": "osid",
+                    "domain": "gemini.google.com",
+                    "path": "/",
+                },
+            ]
+        )
+
+        assert extract_cookie_value(jar, "SAPISID") == "sapisid"
+        assert extract_cookie_value(jar, "__Secure-1PAPISID") == "one-papisid"
+        assert extract_cookie_value(jar, "OSID") == "osid"
+        osid = next(cookie for cookie in jar.jar if cookie.name == "OSID")
+        assert osid.domain == "gemini.google.com"
+
     def test_session_cookies_are_kept_in_the_cache(self):
         with (
             tempfile.TemporaryDirectory() as directory,
@@ -122,14 +472,195 @@ class TestCookieJar(unittest.TestCase):
                 return_value=Path(directory),
             ),
         ):
-            save_cookies(_cookie_jar(), base_psid="psid")
+            cache_file = get_cookies_cache_path(base_psid="base-psid")
+            assert cache_file is not None
+            assert cache_file != get_cookies_cache_path(base_psid="other-psid")
+            save_cookies(_cookie_jar(), base_psid="base-psid")
             cache_files = list(Path(directory).glob("*.json"))
-            assert len(cache_files) == 1
-            data = json.loads(cache_files[0].read_text(encoding="utf-8"))
+            assert cache_files == [cache_file]
+            assert cache_file.name.startswith(".cached_cookies_")
+            data = json.loads(cache_file.read_text(encoding="utf-8"))
 
+            rotated = Cookies()
+            rotated.set("__Secure-1PSID", "rotated", domain=".google.com", secure=True)
+            rotated.set("__Secure-1PSIDTS", "new-psidts", domain=".google.com", secure=True)
+            save_cookies(rotated, base_psid="base-psid")
+            assert get_cookies_cache_path(base_psid="base-psid") == cache_file
+            assert list(Path(directory).glob("*.json")) == [cache_file]
+            rotated_data = json.loads(cache_file.read_text(encoding="utf-8"))
+
+        assert "alias" not in data
         names = {cookie["name"] for cookie in data["cookies"]}
         assert "OSID" in names
         assert "SID" in names
+        rotated_values = {cookie["name"]: cookie["value"] for cookie in rotated_data["cookies"]}
+        assert rotated_values["__Secure-1PSID"] == "rotated"
+        assert rotated_values["__Secure-1PSIDTS"] == "new-psidts"
+
+    def test_stale_client_save_does_not_overwrite_newer_cached_cookie(self):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch(
+                "gemini_webapi.utils.rotate_1psidts.get_cookie_cache_dir",
+                return_value=Path(directory),
+            ),
+        ):
+            fresh = Cookies()
+            fresh.set("__Secure-1PSID", "psid", domain=".google.com", secure=True)
+            fresh.set("__Secure-1PSIDTS", "fresh-ts", domain=".google.com", secure=True)
+            save_cookies(fresh, base_psid="psid")
+
+            stale = Cookies()
+            stale.set("__Secure-1PSID", "psid", domain=".google.com", secure=True)
+            stale.set("__Secure-1PSIDTS", "old-ts", domain=".google.com", secure=True)
+            save_cookies(
+                stale,
+                base_psid="psid",
+                previous={"__Secure-1PSID": "psid", "__Secure-1PSIDTS": "old-ts"},
+            )
+            cache_file = get_cookies_cache_path(base_psid="psid")
+            assert cache_file is not None
+            saved = json.loads(cache_file.read_text(encoding="utf-8"))
+            values = {cookie["name"]: cookie["value"] for cookie in saved["cookies"]}
+            assert values["__Secure-1PSIDTS"] == "fresh-ts"
+
+    def test_corrupted_cookie_cache_entries_are_skipped(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cache_file = Path(directory) / "cache.json"
+            cache_file.write_text(
+                json.dumps(
+                    {
+                        "cookies": [
+                            "not-a-dict",
+                            {"name": "x", "value": "y", "expires": "bad"},
+                            {
+                                "name": "__Secure-1PSID",
+                                "value": "psid",
+                                "domain": ".google.com",
+                            },
+                            {
+                                "name": "other",
+                                "value": "secret",
+                                "domain": "example.com",
+                            },
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            jar = _load_cached_jar(cache_file)
+            assert jar is not None
+            assert extract_cookie_value(jar, "__Secure-1PSID") == "psid"
+            assert extract_cookie_value(jar, "x") == "y"
+            assert extract_cookie_value(jar, "other") is None
+
+
+class TestCookieCacheRotation(unittest.IsolatedAsyncioTestCase):
+    async def test_fresh_cache_rotation_skips_post_and_refreshes_jar(self):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch(
+                "gemini_webapi.utils.rotate_1psidts.get_cookie_cache_dir",
+                return_value=Path(directory),
+            ),
+        ):
+            jar = Cookies()
+            jar.set("__Secure-1PSID", "psid", domain=".google.com", secure=True)
+            jar.set("__Secure-1PSIDTS", "old-ts", domain=".google.com", secure=True)
+            response = MagicMock(spec=Response)
+            response.status_code = 200
+            response.http_version = 2
+            response.raise_for_status = MagicMock()
+
+            async def fake_post(**kwargs):
+                jar.set("__Secure-1PSIDTS", "new-ts", domain=".google.com", secure=True)
+                return response
+
+            session = MagicMock(spec=AsyncSession)
+            session.cookies = jar
+            session.post = AsyncMock(side_effect=fake_post)
+
+            assert await rotate_1psidts(session, base_psid="psid") == "new-ts"
+            jar.set("__Secure-1PSIDTS", "stale-ts", domain=".google.com", secure=True)
+            assert await rotate_1psidts(session, base_psid="psid") == "new-ts"
+            assert session.post.await_count == 1
+            assert extract_cookie_value(jar, "__Secure-1PSIDTS") == "new-ts"
+
+
+class TestBrowserCacheLookup(unittest.IsolatedAsyncioTestCase):
+    async def test_browser_cookies_use_the_stable_browser_cache_slot(self):
+        browser_cookie_list = [
+            {
+                "name": "__Secure-1PSID",
+                "value": "browser-psid",
+                "domain": ".google.com",
+                "path": "/",
+            },
+            {
+                "name": "__Secure-1PSIDTS",
+                "value": "browser-psidts",
+                "domain": ".google.com",
+                "path": "/",
+            },
+        ]
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch(
+                "gemini_webapi.utils.rotate_1psidts.get_cookie_cache_dir",
+                return_value=Path(directory),
+            ),
+            patch(
+                "gemini_webapi.utils.get_access_token.load_browser_cookies",
+                return_value={"firefox": browser_cookie_list},
+            ),
+            patch(
+                "gemini_webapi.utils.get_access_token._send_request",
+                AsyncMock(return_value=_response(text='"SNlM0e":"token"')),
+            ),
+        ):
+            session = await get_access_token({})
+            try:
+                assert session.cookie_source == "Browser (firefox)"
+                assert session.base_psid is None
+                assert session.cache_key == BROWSER_COOKIE_CACHE_KEY
+            finally:
+                await session.client.close()
+
+    async def test_browser_cache_is_used_even_if_browser_cookies_changed(self):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch(
+                "gemini_webapi.utils.rotate_1psidts.get_cookie_cache_dir",
+                return_value=Path(directory),
+            ),
+        ):
+            cached = Cookies()
+            cached.set("__Secure-1PSID", "rotated-psid", domain=".google.com", secure=True)
+            cached.set("__Secure-1PSIDTS", "cached-psidts", domain=".google.com", secure=True)
+            save_cookies(cached, cache_key=BROWSER_COOKIE_CACHE_KEY)
+
+            with (
+                patch(
+                    "gemini_webapi.utils.get_access_token.load_browser_cookies",
+                    side_effect=AssertionError(
+                        "Browser cookies should not be read when the stable cache is usable"
+                    ),
+                ),
+                patch(
+                    "gemini_webapi.utils.get_access_token._send_request",
+                    AsyncMock(return_value=_response(text='"SNlM0e":"token"')),
+                ) as send,
+            ):
+                session = await get_access_token({})
+                try:
+                    assert session.cookie_source == "Cache (browser)"
+                    assert session.base_psid is None
+                    assert session.cache_key == BROWSER_COOKIE_CACHE_KEY
+                    sent_jar = send.call_args.args[1]
+                    assert extract_cookie_value(sent_jar, "__Secure-1PSID") == "rotated-psid"
+                    assert extract_cookie_value(sent_jar, "__Secure-1PSIDTS") == "cached-psidts"
+                finally:
+                    await session.client.close()
 
 
 class TestInitLifecycle(unittest.IsolatedAsyncioTestCase):
@@ -172,6 +703,20 @@ class TestInitLifecycle(unittest.IsolatedAsyncioTestCase):
         assert client.language == "en"
         await client.close()
 
+    async def test_init_forwards_timeout_to_access_token_fetch(self):
+        client = GeminiClient(cookies="__Secure-1PSID=psid")
+        with (
+            patch(
+                "gemini_webapi.client.get_access_token",
+                AsyncMock(return_value=_init_session()),
+            ) as fetch,
+            patch.object(GeminiClient, "_init_rpc", AsyncMock()),
+        ):
+            await client.init(auto_refresh=False, timeout=12.5)
+
+        assert fetch.call_args.kwargs["timeout"] == 12.5
+        await client.close()
+
     async def test_the_running_retry_does_not_re_enter_init(self):
         class FakeClient:
             _initializing = True
@@ -195,6 +740,179 @@ class TestInitLifecycle(unittest.IsolatedAsyncioTestCase):
 
         assert raised is not None
         assert fake.calls == 1
+
+
+class TestBotGuardStartup(unittest.IsolatedAsyncioTestCase):
+    async def test_initial_cookie_is_sent_over_stdin_not_env(self):
+        class FakeStdin:
+            def __init__(self):
+                self.written = b""
+
+            def write(self, data):
+                self.written += data
+
+            async def drain(self):
+                return None
+
+        class FakeStdout:
+            async def readline(self):
+                return b'{"ready": true}\n'
+
+        class FakeStderr:
+            async def readline(self):
+                return b""
+
+        class FakeProcess:
+            returncode = None
+
+            def __init__(self):
+                self.stdin = FakeStdin()
+                self.stdout = FakeStdout()
+                self.stderr = FakeStderr()
+
+            async def wait(self):
+                self.returncode = 0
+                return 0
+
+        process = FakeProcess()
+
+        async def fake_exec(*args, **kwargs):
+            return process
+
+        provider = BotGuardProvider(
+            "__Secure-1PSID=secret; SAPISID=sapisid",
+            node="fake-node",
+            proxy="http://user:pass@127.0.0.1:8080",
+            locale="vi",
+            timezone="Asia/Ho_Chi_Minh",
+            user_agent="Matched Firefox UA",
+        )
+        try:
+            with (
+                patch.dict(
+                    os.environ,
+                    {
+                        "GEMINI_BOTGUARD_PROXY": "http://env-proxy:8080",
+                        "GEMINI_BOTGUARD_LOCALE": "en",
+                        "GEMINI_BOTGUARD_TIMEZONE": "UTC",
+                        "GEMINI_BOTGUARD_UA": "Env Chrome UA",
+                        "GEMINI_BOTGUARD_URL": "https://example.com/",
+                    },
+                ),
+                patch("asyncio.create_subprocess_exec", fake_exec),
+            ):
+                await provider.start()
+        finally:
+            await provider.close()
+
+        assert b"secret" in process.stdin.written
+        init_line = process.stdin.written.splitlines()[0]
+        init_data = json.loads(init_line)
+        assert init_data["method"] == "init"
+        assert init_data["cookie"] == "__Secure-1PSID=secret; SAPISID=sapisid"
+        assert init_data["proxy"] == "http://user:pass@127.0.0.1:8080"
+        assert init_data["url"] == str(Endpoint.INIT)
+        assert init_data["locale"] == "vi"
+        assert init_data["timezone"] == "Asia/Ho_Chi_Minh"
+        assert init_data["userAgent"] == "Matched Firefox UA"
+
+
+class TestBotGuardUserAgent(unittest.TestCase):
+    def test_impersonated_profiles_match_curl_cffi_ua(self):
+        assert impersonated_user_agent("chrome100") == (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/100.0.4896.75 Safari/537.36"
+        )
+        assert impersonated_user_agent("chrome154") == (
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/154.0.0.0 Safari/537.36"
+        )
+        assert impersonated_user_agent("firefox133") == (
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:133.0) Gecko/20100101 Firefox/133.0"
+        )
+        assert impersonated_user_agent("edge101") == (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/101.0.4951.64 Safari/537.36 "
+            "Edg/101.0.1210.47"
+        )
+        assert impersonated_user_agent("safari270") == (
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+            "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.0 "
+            "Safari/605.1.15"
+        )
+        assert impersonated_user_agent("tor145") == (
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:128.0) Gecko/20100101 Firefox/128.0"
+        )
+        assert impersonated_user_agent("chrome") is not None
+        assert impersonated_user_agent("not-a-profile") is None
+        assert impersonated_user_agent(None) is None
+
+    def test_identity_env_vars_are_ignored(self):
+        with patch.dict(
+            os.environ,
+            {
+                "GEMINI_BOTGUARD_PROXY": "http://env-proxy:8080",
+                "GEMINI_BOTGUARD_LOCALE": "en",
+                "GEMINI_BOTGUARD_TIMEZONE": "UTC",
+                "GEMINI_BOTGUARD_UA": "Forced Chrome UA",
+                "GEMINI_BOTGUARD_URL": "https://example.com/",
+            },
+        ):
+            provider = BotGuardProvider(
+                "__Secure-1PSID=psid",
+                proxy="http://client-proxy:8080",
+                locale="vi",
+                timezone="Asia/Ho_Chi_Minh",
+                user_agent="Matched Firefox UA",
+            )
+        assert provider.proxy == "http://client-proxy:8080"
+        assert provider.locale == "vi"
+        assert provider.timezone == "Asia/Ho_Chi_Minh"
+        assert provider.user_agent == "Matched Firefox UA"
+        assert provider.page_url == str(Endpoint.INIT)
+
+    def test_client_passes_matched_firefox_user_agent_to_sidecar(self):
+        with patch.dict(os.environ, {"GEMINI_BOTGUARD_UA": "Forced Chrome UA"}):
+            client = GeminiClient(timezone="Asia/Ho_Chi_Minh")
+            client.impersonate = "firefox133"
+            provider = client._ensure_botguard()
+        assert provider.user_agent == (
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:133.0) Gecko/20100101 Firefox/133.0"
+        )
+        assert provider.locale == client.language
+        assert provider.timezone == "Asia/Ho_Chi_Minh"
+
+
+class TestBotGuardNodePath(unittest.TestCase):
+    def test_node_path_accepts_project_or_node_modules_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory)
+            node_modules = project / "node_modules"
+            node_modules.mkdir()
+            assert _normalize_node_path(str(project)) == str(node_modules)
+            assert _normalize_node_path(str(node_modules)) == str(node_modules)
+            assert _normalize_node_path(None) is None
+
+
+class TestUploadHelpers(unittest.TestCase):
+    def test_filename_is_reduced_to_safe_basename(self):
+        assert _sanitize_filename("../../dir//photo.png") == "photo.png"
+        assert _sanitize_filename("C:\\temp\\photo.png") == "photo.png"
+        for invalid in ("", ".", "..", "bad\r\nname.txt", 'bad"name.txt'):
+            raised = False
+            try:
+                _sanitize_filename(invalid)
+            except ValueError:
+                raised = True
+            assert raised
+
+    def test_in_memory_media_magic_bytes_are_recognized(self):
+        assert _sniff_extension(b"ID3\x03\x00\x00") == ".mp3"
+        assert _sniff_extension(b"\xff\xfb\x90\x00") == ".mp3"
+        assert _sniff_extension(b"RIFF\x00\x00\x00\x00WAVEfmt ") == ".wav"
+        assert _sniff_extension(b"RIFF\x00\x00\x00\x00WEBPVP8 ") == ".webp"
+        assert _sniff_extension(b"\x00\x00\x00\x18ftypisom") == ".mp4"
+        assert _sniff_extension(b"OggS\x00\x02") == ".ogg"
 
 
 class TestArtifacts(unittest.TestCase):

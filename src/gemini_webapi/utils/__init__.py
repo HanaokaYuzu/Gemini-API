@@ -1,5 +1,11 @@
 # flake8: noqa
 
+from .cookie_file import (
+    load_cookies_file,
+    load_netscape_cookies_file,
+    save_cookies_file,
+    save_netscape_cookies_file,
+)
 from .decorators import (
     calculate_backoff,
     execute_with_retry,
@@ -22,7 +28,6 @@ from .rotate_1psidts import (
     clear_cookies_cache,
     extract_cookie_value,
     get_cookies_cache_path,
-    migrate_legacy_cache,
     rotate_1psidts,
     save_cookies,
 )

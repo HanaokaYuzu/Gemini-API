@@ -4,11 +4,11 @@ import re
 import reprlib
 from typing import Any
 
-import orjson as json
+import msgspec
 
 from .logger import logger
 
-_LENGTH_MARKER_PATTERN = re.compile(r"(\d+)\n")
+_LENGTH_MARKER_PATTERN = re.compile(r"([0-9]+)\n")
 _FLICKER_ESC_RE = re.compile(r"\\+[`*_~].*$")
 
 
@@ -197,8 +197,8 @@ class StreamingFrameParser:
                 continue
 
             try:
-                parsed = json.loads(chunk)
-            except json.JSONDecodeError:
+                parsed = msgspec.json.decode(chunk)
+            except msgspec.DecodeError:
                 logger.debug(
                     f"Failed to parse streaming frame with length {len(chunk)}. "
                     f"Frame content: {reprlib.repr(chunk)}"
@@ -256,6 +256,9 @@ class StreamingFrameParser:
             return False
         length_val = match.group(1)
         self.expected_units = int(length_val)
+        # Google's length counts the newline after the marker as well as the
+        # trailing newline after the JSON payload, so the frame content starts
+        # at len(length_val), not after the matched newline.
         self.payload_start = len(length_val)
         self.scanned_chars = 0
         self.scanned_units = 0
@@ -301,8 +304,8 @@ def extract_json_from_response(text: str) -> list:
 
     # Extract the entire content if parsing by frames failed
     content_stripped = content.strip()
-    with contextlib.suppress(json.JSONDecodeError):
-        parsed = json.loads(content_stripped)
+    with contextlib.suppress(msgspec.DecodeError):
+        parsed = msgspec.json.decode(content_stripped)
         return parsed if isinstance(parsed, list) else [parsed]
     # Extract with NDJSON
     collected_lines = []
@@ -312,8 +315,8 @@ def extract_json_from_response(text: str) -> list:
             continue
 
         try:
-            parsed = json.loads(line)
-        except json.JSONDecodeError:
+            parsed = msgspec.json.decode(line)
+        except msgspec.DecodeError:
             continue
 
         if isinstance(parsed, list):

@@ -1,15 +1,8 @@
 import re
 from enum import Enum, IntEnum, StrEnum
-from functools import cache
 
-import orjson as json
 from curl_cffi import CurlHttpVersion
 from curl_cffi.requests import BrowserTypeLiteral
-from loguru import logger
-
-STREAMING_FLAG_INDEX = 7
-GEM_FLAG_INDEX = 19
-TEMPORARY_CHAT_FLAG_INDEX = 45
 
 
 class Field(IntEnum):
@@ -37,53 +30,40 @@ class Field(IntEnum):
     MEDIA = 86
 
 
-BROWSER_TYPE: BrowserTypeLiteral = (
-    "chrome145"  # Default to chrome145 to avoid Device Bound Session Credentials
-)
+BROWSER_TYPE: BrowserTypeLiteral = "chrome"  # Although Chrome is the default, we need to use Firefox to obtain the cookies to prevent DBSC issues.
 
-CARD_CONTENT_RE = re.compile(r"^https?://googleusercontent\.com/card_content/\d+")
+CARD_CONTENT_RE = re.compile(r"^https?://googleusercontent\.com/card_content/[0-9]+")
 # Placeholder links Gemini leaves in reply text where a rendered attachment belongs. The
 # path can carry several segments - a web image search returns
 # `image_collection/image_retrieval/<id>` - which a single-segment pattern left behind.
-ARTIFACTS_RE = re.compile(r"https?://googleusercontent\.com/(?:\w+/)+\d+(?:_\d+)*\n*")
-MODEL_PREFIX_RE = re.compile(r"^gemini-(?:\d+(?:\.\d+)?-)?")
+ARTIFACTS_RE = re.compile(
+    r"https?://googleusercontent\.com/(?:[A-Za-z0-9_-]+/)+[0-9]+(?:_[0-9]+)*\n*"
+)
+GENERATED_GIF_RE = re.compile(r"https?://googleusercontent\.com/generated_animated_image/[0-9]+")
+MODEL_PREFIX_RE = re.compile(r"^gemini-(?:[0-9]+(?:\.[0-9]+)?-)?")
 DEFAULT_METADATA = ["", "", "", None, None, None, None, None, None, ""]
-
-MODEL_HEADER_KEY = "x-goog-ext-525001261-jspb"
 
 DEFAULT_LANGUAGE = "en"
 DEFAULT_PUSH_ID = "feeds/mcudyrk2a4khkz"
 
 COOKIE_CACHE_PREFIX = ".cached_cookies_"
 COOKIE_CACHE_EXTENSION = ".json"
+BROWSER_COOKIE_CACHE_KEY = "browser_cookie3"
 COOKIE_1PSID = "__Secure-1PSID"
 COOKIE_1PSIDTS = "__Secure-1PSIDTS"
-
-# Gemini Flash Quota: Targeted at Gemini Flash & Flash Lite models
-GEMINI_FLASH_QUOTA_PAYLOAD = "[[[1,11],[2,11],[6,11]]]"
-
-# Gemini Advanced Quota: Targeted at Gemini Pro models & Extended Thinking level
-GEMINI_ADVANCED_QUOTA_PAYLOAD = "[[[1,4],[6,6],[1,15]]]"
-
-
-def build_model_header(
-    model_id: str, capacity_tail: str | int, model_number: int
-) -> dict[str, str]:
-    """Builds the complete HTTP header dictionary required for model selection."""
-    return {
-        MODEL_HEADER_KEY: f'[1,null,null,null,"{model_id}",null,null,0,[4,5,6,8],null,null,{capacity_tail}, null,null,{model_number}]',
-        "x-goog-ext-73010989-jspb": "[0]",
-        "x-goog-ext-73010990-jspb": "[0,0,0]",
-    }
 
 
 class Endpoint(StrEnum):
     GOOGLE = "https://www.google.com"
     INIT = "https://gemini.google.com/app"
-    GENERATE = "https://gemini.google.com/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate"
     ROTATE_COOKIES = "https://accounts.google.com/RotateCookies"
     UPLOAD = "https://content-push.googleapis.com/upload"
+    SKILL_UPLOAD = "https://contribution.usercontent.google.com/upload?upload_schema=agent_skills"
     BATCH_EXEC = "https://gemini.google.com/_/BardChatUi/data/batchexecute"
+    USAGE_PAGE = "https://gemini.google.com/usage"
+    GRAPHQL_USAGE = (
+        "https://gemini.google.com/_/BardChatUi/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery"
+    )
 
 
 class GRPC(StrEnum):
@@ -98,13 +78,12 @@ class GRPC(StrEnum):
     MARK_LAST_CONVERSATION_TURN = "kOWVAe"
     GENERATE_HEADLINE = "ukz1Fe"
 
-    # Gem methods
-    LIST_BOTS = "CNgdBe"
-    CREATE_BOT = "oMH3Zd"
-    GET_BOT = "HcT8bb"
-    UPDATE_BOT_METADATA = "kHv0Vd"
-    DELETE_BOT = "UXcSJb"
-    DELETE_BOT_AND_CONVERSATIONS = "Nwkn9"
+    # Skills methods (the live replacement for deprecated Gems)
+    LIST_MANAGED_SKILLS = "cCSu7"
+    LIST_RECOMMENDED_SKILLS = "z11P6b"
+    ADD_RECOMMENDED_SKILL = "fqaGEc"
+    CREATE_OR_UPDATE_SKILL = "SMuXte"
+    DELETE_MANAGED_SKILL = "SL49ud"
 
     # Task & Research methods
     CREATE_TASK = "Jba3ib"
@@ -129,14 +108,12 @@ class GRPC(StrEnum):
 
     # User & System methods
     GET_USER_STATUS = "otAQ7b"
-    CHECK_GEMINI_QUOTA = "qpEbW"
     CHECK_QUOTA = "aPya6c"
     DOWNLOAD_GENERATED_IMAGE = "c8o8Fe"
     GET_ABUSE_STATUS = "GPRiHf"
     UPDATE_USER_PREFERENCES = "L5adhe"
     READ_USER_PREFERENCES = "ESY5D"
     CONTINUE_SHARED_CONVERSATION = "ra9Swb"
-    GET_USAGE_INFO = "jSf9Qc"
 
 
 # Header sets are built here rather than inline in `Headers` so that every enum
@@ -157,10 +134,6 @@ _ROTATE_COOKIES_HEADERS = {
     "Origin": "https://accounts.google.com",
 }
 _UPLOAD_HEADERS = {"X-Tenant-Id": "bard-storage"}
-_BATCH_EXEC_HEADERS = {
-    MODEL_HEADER_KEY: "[1,null,null,null,null,null,null,null,[4,5,6,8],null,null,null,null,null,null,null]",
-    "x-goog-ext-73010989-jspb": "[0]",
-}
 
 
 class Headers(Enum):
@@ -169,98 +142,6 @@ class Headers(Enum):
     GEMINI = _GEMINI_HEADERS
     ROTATE_COOKIES = _ROTATE_COOKIES_HEADERS
     UPLOAD = _UPLOAD_HEADERS
-    BATCH_EXEC = _BATCH_EXEC_HEADERS
-
-
-@cache
-def warn_deprecated_model(usage: str) -> None:
-    """Log the :class:`Model` deprecation, once per call site."""
-    logger.warning(
-        f"{usage} relies on the deprecated `Model` enum, which will be removed. Pass a model name "
-        "string instead: models are discovered per account at runtime, so the values hardcoded "
-        "here go stale whenever Google renames, renumbers or retiers a model."
-    )
-
-
-class Model(Enum):
-    """Deprecated, pending removal. Pass a model name string, or an :class:`AvailableModel`.
-
-    Model identity is discovered per account at initialization, which keeps names, ids and tier
-    capacity current without a library release. These members cannot: their ids go stale, and the
-    `PLUS_`/`ADVANCED_` variants ask the caller to know their own account tier - the same value
-    :meth:`gemini_webapi.types.AvailableModel.compute_capacity` reads from the account itself.
-
-    Nothing in this library resolves models through the enum. A member passed to
-    `generate_content` is still mapped onto the account's equivalent model, with a warning; that
-    compatibility shim is all that remains.
-    """
-
-    UNSPECIFIED = ("unspecified", {}, False)
-    BASIC_PRO = (
-        "gemini-pro",
-        build_model_header("9d8ca3786ebdfbea", 1, 3),
-        False,
-    )
-    BASIC_FLASH = (
-        "gemini-flash",
-        build_model_header("fbb127bbb056c959", 1, 1),
-        False,
-    )
-    BASIC_LITE = (
-        "gemini-flash-lite",
-        build_model_header("cf41b0e0dd7d53e5", 1, 6),
-        False,
-    )
-    PLUS_PRO = (
-        "gemini-pro-plus",
-        build_model_header("e6fa609c3fa255c0", 4, 3),
-        True,
-    )
-    PLUS_FLASH = (
-        "gemini-flash-plus",
-        build_model_header("56fdd199312815e2", 4, 1),
-        True,
-    )
-    PLUS_LITE = (
-        "gemini-flash-lite-plus",
-        build_model_header("8c46e95b1a07cecc", 4, 6),
-        True,
-    )
-    ADVANCED_PRO = (
-        "gemini-pro-advanced",
-        build_model_header("e6fa609c3fa255c0", 2, 3),
-        True,
-    )
-    ADVANCED_FLASH = (
-        "gemini-flash-advanced",
-        build_model_header("56fdd199312815e2", 2, 1),
-        True,
-    )
-    ADVANCED_LITE = (
-        "gemini-flash-lite-advanced",
-        build_model_header("8c46e95b1a07cecc", 2, 6),
-        True,
-    )
-
-    def __init__(self, name, header, advanced_only):
-        self.model_name = name
-        self.model_header = header
-        self.advanced_only = advanced_only
-
-    @property
-    def model_id(self) -> str:
-        """Extract the internal model_id from the model_header."""
-        header_value = self.model_header.get(MODEL_HEADER_KEY)
-        if not header_value:
-            return ""
-
-        try:
-            from .utils.parsing import get_nested_value
-
-            parsed = json.loads(header_value)
-            return get_nested_value(parsed, [4], "")
-        except json.JSONDecodeError:
-            return ""
 
 
 class AccountStatus(IntEnum):

@@ -18,10 +18,10 @@ classifiers = [
 ]
 requires-python = ">=3.11"
 dependencies = [
-  "curl-cffi~=0.16.3",
-  "loguru~=0.7.3",
-  "orjson~=3.11.9",
-  "pydantic~=2.12.5",
+  "curl-cffi>=0.17.1",
+  "loguru>=0.8.0",
+  "msgspec>=0.23.0",
+  "pydantic>=2.14.4",
 ]
 dynamic = ["version"]
 
@@ -29,18 +29,24 @@ dynamic = ["version"]
 browser = ["browser-cookie3"]
 dev = ["pyright", "ruff", "ty"]
 
-[dependency-groups]
-dev = [
-  "gemini-webapi[browser,dev]", # browser extra keeps the optional import type-checkable
-]
+[project.scripts]
+gemini-webapi = "gemini_webapi.cli:main"
 
 [project.urls]
 Repository = "https://github.com/HanaokaYuzu/Gemini-API"
 Issues = "https://github.com/HanaokaYuzu/Gemini-API/issues"
 
+[dependency-groups]
+dev = [
+  "gemini-webapi[browser,dev]",  # browser extra keeps the optional import type-checkable
+]
+
 [tool.setuptools.packages.find]
 where = ["src"]
-include = ["gemini_webapi"]
+include = ["gemini_webapi*"]
+
+[tool.setuptools.package-data]
+"gemini_webapi.utils" = ["*.js"]
 
 [tool.setuptools_scm]
 version_scheme = "post-release"
@@ -52,25 +58,25 @@ target-version = "py311"
 
 [tool.ruff.lint]
 select = [
-  "B",   # flake8-bugbear
+  "B",  # flake8-bugbear
   "C4",  # flake8-comprehensions
-  "E",   # pycodestyle errors
-  "F",   # pyflakes
-  "G",   # flake8-logging-format
-  "I",   # isort
-  "LOG", # flake8-logging
-  "N",   # pep8-naming
-  "PIE", # flake8-pie
+  "E",  # pycodestyle errors
+  "F",  # pyflakes
+  "G",  # flake8-logging-format
+  "I",  # isort
+  "LOG",  # flake8-logging
+  "N",  # pep8-naming
+  "PIE",  # flake8-pie
   "PT",  # flake8-pytest-style
-  "RET", # flake8-return
-  "RUF", # ruff-specific rules
-  "SIM", # flake8-simplify
-  "TID", # flake8-tidy-imports
+  "RET",  # flake8-return
+  "RUF",  # ruff-specific rules
+  "SIM",  # flake8-simplify
+  "TID",  # flake8-tidy-imports
   "UP",  # pyupgrade
-  "W",   # pycodestyle warnings
+  "W",  # pycodestyle warnings
 ]
 ignore = [
-  "E501", # line too long, enforced by the formatter for code
+  "E501",  # line too long, enforced by the formatter for code
 ]
 
 [tool.ruff.format]

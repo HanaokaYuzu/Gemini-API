@@ -33,8 +33,9 @@ A reverse-engineered asynchronous Python wrapper for the [Google Gemini](https:/
 - **Persistent Cookies** - Automatically refreshes cookies in background. Optimized for always-on services.
 - **Image Generation** - Natively supports generating and editing images with natural language.
 - **Video & Audio Generation** - Supports generating videos and audio/music content natively.
+- **Live Media Tools** - Single-select image, video, music, Canvas, and Google Search tools with live option controls and Canvas artifacts.
 - **Deep Research** - Full deep research workflow with plan creation, status polling, and result retrieval.
-- **System Prompt** - Supports customizing the model's system prompt with [Gemini Gems](https://gemini.google.com/gems/view).
+- **Skills** - Supports managing Gemini's live managed Skills (the replacement for Gems) and mentioning them in chat turns.
 - **Extension Support** - Supports generating content with [Gemini extensions](https://gemini.google.com/extensions), such as YouTube and Gmail.
 - **Classified Outputs** - Categorizes text, thoughts, images, videos, and audio in the response.
 - **Streaming Mode** - Supports stream generation, yielding partial outputs as they are generated.
@@ -51,6 +52,7 @@ A reverse-engineered asynchronous Python wrapper for the [Google Gemini](https:/
 - [Usage](#usage)
   - [Initialization](#initialization)
   - [Generate Content](#generate-content)
+  - [Live Tools and Media Options](#live-tools-and-media-options)
   - [Generate Content with Files](#generate-content-with-files)
   - [Conversations Across Multiple Turns](#conversations-across-multiple-turns)
   - [Continue Previous Conversations](#continue-previous-conversations)
@@ -60,11 +62,8 @@ A reverse-engineered asynchronous Python wrapper for the [Google Gemini](https:/
   - [Streaming Mode](#streaming-mode)
   - [Select Language Model](#select-language-model)
   - [List Available Models](#list-available-models)
-  - [Apply System Prompt with Gemini Gems](#apply-system-prompt-with-gemini-gems)
-  - [Manage Custom Gems](#manage-custom-gems)
-    - [Create a Custom Gem](#create-a-custom-gem)
-    - [Update an Existing Gem](#update-an-existing-gem)
-    - [Delete a Custom Gem](#delete-a-custom-gem)
+  - [Check Usage Limits](#check-usage-limits)
+  - [Manage Managed Skills (replaces deprecated Gems)](#manage-managed-skills-replaces-deprecated-gems)
   - [Retrieve Model's Thought Process](#retrieve-models-thought-process)
   - [Retrieve Images in Response](#retrieve-images-in-response)
   - [Generate and Edit Images](#generate-and-edit-images)
@@ -86,13 +85,48 @@ A reverse-engineered asynchronous Python wrapper for the [Google Gemini](https:/
 >
 > This package requires Python 3.11 or higher.
 
+<!-- Split line -->
+
+> [!IMPORTANT]
+>
+> Chat generation now uses Gemini's WebChannel `processSession` transport and its
+> BotGuard attestation. The attestation runs in a small Node.js sidecar, so you also
+> need Node.js and `playwright-core` (`npm install playwright-core`) plus a Chrome or
+> Chromium installation. If it is not on Node's default resolution path, point
+> `GEMINI_BOTGUARD_NODE_PATH` at the directory containing `playwright-core`
+> (usually the project's `node_modules` directory; a parent directory containing
+> `node_modules` is also accepted), and set `GEMINI_BOTGUARD_CHROME` when Chrome
+> is not in a standard location.
+>
+> Each `GeminiClient` starts its own sidecar and browser context using that client's
+> cookies, so different accounts are isolated. The WAA API key, request key and
+> challenge are read from the live Gemini page traffic rather than hardcoded. Locale,
+> timezone, proxy, and the browser User-Agent are passed from the client to the
+> sidecar directly: locale/timezone follow the client (`language`/`timezone`), and the
+> User-Agent (plus Playwright's derived platform metadata) always mirrors the exact
+> default User-Agent sent by `curl_cffi` for the configured `impersonate` profile
+> instead of the container OS. Browser identity is not read from separate environment
+> overrides, so the sidecar and HTTP client stay in sync.
+>
+> In Docker, install Chrome/Chromium with its shared libraries and run with enough
+> `/dev/shm` (the sidecar already passes `--no-sandbox` and
+> `--disable-dev-shm-usage`). Headless Chrome is used by default and falls back to
+> headful when a display is available. If BotGuard rejects pure headless mode, run
+> under Xvfb and force headful mode:
+>
+> ```bash
+> xvfb-run -a env GEMINI_BOTGUARD_HEADLESS=false python your_app.py
+> ```
+>
+> `GEMINI_BOTGUARD_HEADLESS` accepts `auto` (default), `true` or `false`.
+
 Install or update the package with pip.
 
 ```sh
 pip install -U gemini_webapi
 ```
 
-Optionally, the package offers a way to automatically import cookies from your local browser via optional dependency `browser-cookie3`. To enable this feature, install `gemini_webapi[browser]` instead. Currently, only Firefox is supported. The latest information about supported browsers can be found in the [browser-cookie3](https://github.com/borisbabic/browser_cookie3) repository.
+Optionally, the package offers a way to automatically import cookies from your local browser via optional dependency `browser-cookie3`. To enable this feature, install `gemini_webapi[browser]` instead. Firefox and LibreWolf are preferred for renewable sessions; supported browsers are listed in the [browser-cookie3](https://github.com/borisbabic/browser_cookie3) repository.
 
 ```sh
 pip install -U gemini_webapi[browser]
@@ -135,7 +169,9 @@ services:
 
 > [!TIP]
 >
-> If cookies expire frequently, use Firefox to extract cookies. Recent versions of Chromium-based browsers use "Device Bound Session Credentials", which improves security but causes cookies to remain valid for only a few hours and prevents them from being renewed.
+> If cookies expire frequently, use Firefox (or LibreWolf) to extract cookies. Recent versions of Chromium-based browsers use "Device Bound Session Credentials" (DBSC), which binds cookies to the Chrome profile and prevents them from being renewed through the HTTP rotation endpoint.
+>
+> Firefox-sourced cookies work with the new `processSession` transport and BotGuard sidecar: browser import preserves the full Google cookie set (including `SAPISID`/`__Secure-1PAPISID` needed for request signing), background rotation continues through `RotateCookies`, and volatile rotated cookies (`__Secure-1PSIDTS`, `*PSIDCC`) are refreshed in place inside the existing BotGuard sidecar without restarting the browser context. The sidecar is rebuilt only when the stable signed-in identity changes or the browser rejects a cookie update.
 
 ## Usage
 
@@ -150,6 +186,7 @@ from gemini_webapi import GeminiClient
 # Replace with the Cookie request header of a signed-in gemini.google.com session.
 # It must include __Secure-1PSID; the rest of the signed-in set is now required too.
 Cookie_Header = "__Secure-1PSID=...; __Secure-1PSIDTS=...; SID=...; HSID=...; SSID=...; APISID=...; SAPISID=...; OSID=..."
+
 
 async def main():
     # If browser-cookie3 is installed, simply use `client = GeminiClient()`
@@ -180,6 +217,74 @@ asyncio.run(main())
 > [!TIP]
 >
 > Simply use `print(response)` to get the same output if you just want to see the response text.
+
+### Live Tools and Media Options
+
+Pass `tool` to `generate_content`, `generate_content_stream`, `ChatSession.send_message`, or `ChatSession.send_message_stream`. Tool selection is **single-select**: selecting more than one tool raises an error. Each option group is single-select too, so passing more than one value for an option raises an error.
+
+Available tools: `"image"`, `"video"`, `"music"`, `"canvas"`, `"search"`, and `"deep_research"`. Deep Research uses the unified `tool="deep_research"` mode; `client.deep_research()` and its plan/start helpers run that mode automatically.
+
+| Tool            | Options         | Live values (default first)                                                                                                                                                                                                                                                                                        |
+| --------------- | --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `image`         | `image_options` | `aspect_ratio`: `"1:1"`, `"9:16"`, `"3:4"`, `"4:3"`, `"16:9"`; `format`: `"image"`, `"gif"`                                                                                                                                                                                                                        |
+| `video`         | `video_options` | `aspect_ratio`: `"16:9"`, `"9:16"`; `format`: `"video"`, `"gif"`                                                                                                                                                                                                                                                   |
+| `music`         | `music_options` | `duration`: `"short"`, `"standard"`; `vocals`: `"custom"`, `"lyrics"`, `"instrumental"`; `genre`: `"pop"`, `"hip_hop"`, `"rock"`, `"kpop"`, `"latin"`, `"electronic"`, `"rnb"`, `"country"`, `"afrobeat"`, `"reggae"`, `"jazz_blues"`, `"classical"`, `"folk"`, `"lofi"`, `"acoustic"`, `"cinematic"`, `"ambient"` |
+| `canvas`        | none            | no options                                                                                                                                                                                                                                                                                                         |
+| `search`        | none            | no options                                                                                                                                                                                                                                                                                                         |
+| `deep_research` | none            | use `client.deep_research()` for the full workflow, or `tool="deep_research"` for the first planning turn                                                                                                                                                                                                          |
+
+Omitting an option lets the live web defaults apply: image sends no option fields, video uses landscape `16:9` + normal video format, and music sends no option fields. Options can be passed as dictionaries or the exported `ImageOptions`, `VideoOptions`, and `MusicOptions` models.
+
+```python
+from gemini_webapi.types import MusicDuration, MusicGenre, MusicVocals
+
+
+async def main():
+    # Image with live aspect ratio and GIF output
+    image = await client.generate_content(
+        "A tiny red heart beating on a white background",
+        tool="image",
+        image_options={"aspect_ratio": "16:9", "format": "gif"},
+    )
+    print(image.images)  # GeneratedGif for GIF output
+
+    # Video with portrait aspect ratio and GIF output
+    video = await client.generate_content(
+        "A tiny red balloon floating up into a blue sky",
+        tool="video",
+        video_options={"aspect_ratio": "9:16", "format": "gif"},
+    )
+
+    # Music with live duration/vocals/genre options
+    music = await client.generate_content(
+        "A soft rainy lofi beat",
+        tool="music",
+        music_options={
+            "duration": MusicDuration.SHORT,
+            "vocals": MusicVocals.INSTRUMENTAL,
+            "genre": MusicGenre.LOFI,
+        },
+    )
+    print(music.media)
+
+    # Canvas returns file artifacts in ModelOutput.canvas_artifacts
+    canvas = await client.generate_content(
+        "Create a tiny webpage that says Hello Canvas.",
+        tool="canvas",
+    )
+    for artifact in canvas.canvas_artifacts:
+        print(artifact.filename, artifact.title, artifact.url)
+
+    # Google Search tool
+    search = await client.generate_content(
+        "What is the current UTC time?",
+        tool="search",
+    )
+    print(search.text)
+
+
+asyncio.run(main())
+```
 
 ### Generate Content with Files
 
@@ -340,20 +445,21 @@ asyncio.run(main())
 
 You can specify which language model to use by passing the `model` argument to `GeminiClient.generate_content` or `GeminiClient.start_chat`. Omit it, or pass `None`, to let Google use your account's default model.
 
-Models are discovered **dynamically** at init time from your account, along with the request headers and tier capacity each one needs. Pass a name, alias, display name or id string - or an `AvailableModel` straight from `list_models()`. Names follow whatever Google publishes to your account (currently `gemini-pro`, `gemini-flash` and `gemini-flash-lite`), so run the snippet below to see your own list rather than hardcoding one.
+Models are discovered **dynamically** at init time from your account, along with the request headers and tier capacity each one needs. Pass a name, alias, display name or id string - or an `AvailableModel` straight from `list_models()`. Names follow whatever Google publishes to your account, so run the snippet below to see your own list rather than hardcoding one.
 
 ```python
 async def main():
     for model in client.list_models() or []:
         print(model.model_name, "|", model.display_name, "| available:", model.is_available)
 
+    model = next((m for m in client.list_models() or [] if m.is_available), None)
     response1 = await client.generate_content(
         "What's your language model version? Reply with the version number only.",
-        model="gemini-flash",  # a name, alias, display name or id
+        model=model,
     )
-    print(f"Model version (gemini-flash): {response1.text}")
+    print(f"Model version ({model}): {response1.text}")
 
-    chat = client.start_chat(model=client.resolve_model("pro"))
+    chat = client.start_chat(model=model)
     response2 = await chat.send_message(
         "What's your language model version? Reply with the version number only."
     )
@@ -362,32 +468,6 @@ async def main():
 
 asyncio.run(main())
 ```
-
-> [!WARNING]
->
-> The `Model` enum is **deprecated and pending removal**. Its ids and headers are hardcoded, and its `PLUS_`/`ADVANCED_` variants ask you to know your own account tier - a value the client now reads from the account itself, which is why nine members collapse into six actual models.
->
-> `Model.from_name` and `Model.from_dict` have been **removed**; use `client.resolve_model(name)` and `AvailableModel.from_dict` instead. Passing a member to `generate_content` still works for now: it is mapped onto your account's equivalent model, or to the default model if your account has no counterpart, and logs a warning. Names the enum alone knew - `gemini-pro-advanced` and friends - no longer resolve at all; ask for `gemini-pro` and the tier is filled in for you.
-
-You can also pass custom model header strings directly to access models that are not listed above.
-
-```python
-# "model_name" and "model_header" keys must be present
-custom_model = {
-    "model_name": "xxx",
-    "model_header": {
-        "x-goog-ext-525001261-jspb": '[1,null,null,null,"fbb127bbb056c959",null,null,0,[4,5,6,8],null,null,1,null,null,1,1,"EA3C5672-E422-4A5F-BE26-B5B57D3B9AC3"]',
-        "x-goog-ext-73010989-jspb": "[0]",
-        "x-goog-ext-73010990-jspb": "[0,0,0]",
-    },
-}
-
-response = await client.generate_content("What's your model version?", model=custom_model)
-```
-
-> [!NOTE]
->
-> A dictionary is read into an `AvailableModel`: the model id is taken from the header you supply and the header is then rebuilt, so `capacity` and `model_number` come from the dictionary (or its defaults) rather than from other slots of the string. Prefer a model name; reach for this only for a model discovery does not list yet.
 
 ### List Available Models
 
@@ -405,119 +485,63 @@ async def main():
 asyncio.run(main())
 ```
 
-### Apply System Prompt with Gemini Gems
+### Check Usage Limits
 
-System prompts can be applied to conversations via [Gemini Gems](https://gemini.google.com/gems/view). To use a gem, you can pass the `gem` argument to `GeminiClient.generate_content` or `GeminiClient.start_chat`. `gem` can be either a gem ID string or a `gemini_webapi.Gem` object. Only one gem can be applied to a single conversation.
-
-> [!TIP]
->
-> There are some system predefined gems that are not shown to users by default (and therefore may not work properly). Use `client.fetch_gems(include_hidden=True)` to include them in the fetch result.
+The current web app fetches usage limits from its `/usage` page via a GraphQL `executeQuery` request. Call `GeminiClient.fetch_usage_info()` to query the same endpoint and get the normalized pools (`current_5h`, `daily_cap`, `weekly`):
 
 ```python
 async def main():
-    # Fetch all gems for the current account, including both predefined and user-created ones
-    await client.fetch_gems(include_hidden=False)
-
-    # Once fetched, gems will be cached in `GeminiClient.gems`
-    gems = client.gems
-
-    # Get the gem you want to use
-    system_gems = gems.filter(predefined=True)
-    coding_partner = system_gems.get(id="coding-partner")
-
-    response1 = await client.generate_content(
-        "What's your system prompt?",
-        gem=coding_partner,
-    )
-    print(response1.text)
-
-    # Another example with a user-created custom gem
-    # Gem ids are consistent strings. Store them somewhere to avoid fetching gems every time
-    your_gem = gems.get(name="Your Gem Name")
-    your_gem_id = your_gem.id
-    chat = client.start_chat(gem=your_gem_id)
-    response2 = await chat.send_message("What's your system prompt?")
-    print(response2)
+    usage = await client.fetch_usage_info()
+    print(usage["subscription_tier"])
+    for pool in usage["pools"]:
+        print(pool["window"], pool["usage_percentage"], pool["remaining_credits"])
 ```
 
-### Manage Custom Gems
+The result is cached in `client.usage_info` (or `None` until fetched).
 
-You can create, update, and delete your custom gems programmatically with the API. Note that predefined system gems cannot be modified or deleted.
+### Manage Managed Skills (replaces deprecated Gems)
 
-#### Create a Custom Gem
-
-Create a new custom gem with a name, system prompt (instructions), and optional description:
+Gemini has deprecated Gems on the live web UI in favour of managed Skills. Use the Skills API below for new code:
 
 ```python
 async def main():
-    # Create a new custom gem
-    new_gem = await client.create_gem(
-        name="Python Tutor",
-        prompt="You are a helpful Python programming tutor.",
-        description="A specialized gem for Python programming",
+    # Fetch the account's managed skills
+    skills = await client.fetch_skills()
+
+    # Create a skill (instructions are applied through UpdateManagedSkill)
+    skill = await client.create_skill(
+        name="python-tutor",
+        description="Helpful Python programming tutor",
+        instructions="You are an expert Python programming tutor.",
     )
 
-    print(f"Custom gem created: {new_gem}")
+    # Enable/disable or update it
+    await client.set_skill_enabled(skill, False)
+    await client.update_skill(skill, name="advanced-python-tutor", enabled=True)
 
-    # Use the newly created gem in a conversation
+    # Mention it in a chat turn, then delete it when no longer needed
     response = await client.generate_content(
-        "Explain how list comprehensions work in Python", gem=new_gem
+        "Explain how list comprehensions work in Python",
+        skills=skill,
     )
     print(response.text)
-
-
-asyncio.run(main())
+    await client.delete_skill(skill)
 ```
 
-#### Update an Existing Gem
-
-> [!NOTE]
->
-> When updating a gem, you must provide all parameters (name, prompt, description) even if you only want to change one of them.
-
-```python
-async def main():
-    # Get a custom gem (assuming you have one named "Python Tutor")
-    await client.fetch_gems()
-    python_tutor = client.gems.get(name="Python Tutor")
-
-    # Update the gem with new instructions
-    updated_gem = await client.update_gem(
-        gem=python_tutor,  # Can also pass gem ID string
-        name="Advanced Python Tutor",
-        prompt="You are an expert Python programming tutor.",
-        description="An advanced Python programming assistant",
-    )
-
-    print(f"Custom gem updated: {updated_gem}")
-
-
-asyncio.run(main())
-```
-
-#### Delete a Custom Gem
-
-```python
-async def main():
-    # Get the gem to delete
-    await client.fetch_gems()
-    gem_to_delete = client.gems.get(name="Advanced Python Tutor")
-
-    # Delete the gem
-    await client.delete_gem(gem_to_delete)  # Can also pass gem ID string
-    print(f"Custom gem deleted: {gem_to_delete.name}")
-
-
-asyncio.run(main())
-```
+The live editor stores each skill as an uploaded `SKILL.md` archive; `create_skill` and `update_skill` upload that archive and register it through `SMuXte` (`cCSu7` list, `z11P6b` recommended, `fqaGEc` add recommended, `SMuXte` create/update/enable, `SL49ud` delete).
 
 ### Retrieve Model's Thought Process
 
 When using models with thinking capabilities, the model's thought process will be populated in `ModelOutput.thoughts`.
 
+Use `thinking_level="low" | "medium" | "high"` to choose how much reasoning the model spends. It defaults to `low`, the web UI's standard level.
+
 ```python
 async def main():
-    response = await client.generate_content("What's 1+1?", model="gemini-pro")
+    response = await client.generate_content(
+        "What's 1+1?",
+        thinking_level="medium",
+    )
     print(response.thoughts)
     print(response.text)
 
@@ -557,7 +581,11 @@ You can save images returned from Gemini locally by calling `Image.save()`. Opti
 
 ```python
 async def main():
-    response = await client.generate_content("Generate some pictures of cats")
+    response = await client.generate_content(
+        "Generate a picture of a cat",
+        tool="image",
+        image_options={"aspect_ratio": "1:1", "format": "image"},
+    )
     for i, image in enumerate(response.images):
         await image.save(path="temp/", filename=f"cat_{i}.png", verbose=True)
         print(image, "\n\n----------------------------------\n\n")
@@ -565,6 +593,8 @@ async def main():
 
 asyncio.run(main())
 ```
+
+To create an animated GIF, pass `image_options={"format": "gif"}` (and optionally an `aspect_ratio`). GIF outputs are returned in `response.images` as `GeneratedGif` objects.
 
 > [!NOTE]
 >
@@ -580,21 +610,37 @@ Gemini can generate videos and audio/music content. These are returned as `Gener
 
 ```python
 async def main():
-    response = await client.generate_content("Generate a short video of a cat playing")
+    video_response = await client.generate_content(
+        "A short video of a cat playing",
+        tool="video",
+        video_options={"aspect_ratio": "16:9", "format": "video"},
+    )
 
     # Save generated videos
-    for video in response.videos:
+    for video in video_response.videos:
         result = await video.save(path="temp/", verbose=True)
         print(f"Video saved: {result}")
 
+    music_response = await client.generate_content(
+        "A calm acoustic guitar melody",
+        tool="music",
+        music_options={
+            "duration": "short",
+            "vocals": "instrumental",
+            "genre": "acoustic",
+        },
+    )
+
     # Save generated media (audio/music)
-    for media in response.media:
+    for media in music_response.media:
         result = await media.save(path="temp/", verbose=True)
         print(f"Media saved: {result}")
 
 
 asyncio.run(main())
 ```
+
+Use `video_options={"format": "gif"}` to receive a `GeneratedGif` in `response.images`; use `format="video"` for `GeneratedVideo` in `response.videos`.
 
 > [!NOTE]
 >
@@ -762,7 +808,7 @@ set_log_level("DEBUG")
 
 ## CLI Tool
 
-A standalone CLI (`cli.py`) is included for interacting with Gemini from the terminal. It supports single-turn questions, multi-turn chat, deep research, image download, and account diagnostics.
+The CLI is part of the `gemini_webapi` package and is installed as the `gemini-webapi` command. It can also be run with `python -m gemini_webapi.cli`. It supports single-turn questions, multi-turn chat, deep research, image download, and account diagnostics.
 
 ### Cookie Setup
 
@@ -772,54 +818,60 @@ Export your cookies from [gemini.google.com](https://gemini.google.com) and save
 { "__Secure-1PSID": "value...", "__Secure-1PSIDTS": "value..." }
 ```
 
-You can also use a browser cookie extension export (array-of-objects format is supported).
+You can also use a browser cookie extension export (array-of-objects format is supported). For Netscape `cookies.txt` exports, use `--cookies-netscape` instead of `--cookies-json`.
 
 > [!NOTE]
 >
-> The CLI automatically persists updated cookies back to the JSON file after each run. Use `--no-persist` to disable this behavior.
+> The CLI automatically persists updated cookies back to the JSON or Netscape cookie file after each run. Use `--no-persist` to disable this behavior.
 
 ### CLI Commands
 
 **Global options** (placed before the subcommand):
 
 ```sh
---cookies-json PATH    Path to cookies JSON file (required)
---proxy URL            Proxy URL (or uses HTTPS_PROXY env)
+--cookies-json PATH      Path to JSON cookie file (one of --cookies-json or --cookies-netscape is required)
+--cookies-netscape PATH  Path to Netscape cookies.txt file
+--proxy URL              Proxy URL
+--account-index N      Google account index / X-Goog-AuthUser (default: 0)
 --model NAME           Model name, alias or id (default: your account's default model)
 --verbose              Enable debug logging
 --no-persist           Don't update cookies file after run
 --request-timeout SEC  HTTP timeout in seconds (default: 300)
+--skip-verify          Skip SSL certificate verification
 ```
 
 **Available commands:**
 
 ```sh
 # Ask a single question (streams by default)
-python cli.py --cookies-json cookies.json ask "What is quantum computing?"
+gemini-webapi --cookies-json cookies.json ask "What is quantum computing?"
+
+# Ask using a Netscape cookies.txt export
+gemini-webapi --cookies-netscape cookies.txt ask "What is quantum computing?"
 
 # Ask with image input
-python cli.py --cookies-json cookies.json ask --image photo.jpg "Describe this"
+gemini-webapi --cookies-json cookies.json ask --image photo.jpg "Describe this"
 
 # Non-streaming mode
-python cli.py --cookies-json cookies.json ask --no-stream "Hello"
+gemini-webapi --cookies-json cookies.json ask --no-stream "Hello"
 
 # Continue a conversation (chat ID from previous output)
-python cli.py --cookies-json cookies.json reply c_abc123 "Tell me more"
+gemini-webapi --cookies-json cookies.json reply c_abc123 "Tell me more"
 
 # List your chat history
-python cli.py --cookies-json cookies.json list
+gemini-webapi --cookies-json cookies.json list
 
 # Read a specific chat conversation
-python cli.py --cookies-json cookies.json read c_abc123
+gemini-webapi --cookies-json cookies.json read c_abc123
 
 # List the models your account can use
-python cli.py --cookies-json cookies.json models
+gemini-webapi --cookies-json cookies.json models
 
 # Download a generated image
-python cli.py --cookies-json cookies.json download "https://..." -o output.png
+gemini-webapi --cookies-json cookies.json download "https://..." -o output.png
 
-# Account diagnostics (status, quotas, usage limits, available models)
-python cli.py --cookies-json cookies.json inspect
+# Account diagnostics (status, abuse markers, extra feature quota, available models)
+gemini-webapi --cookies-json cookies.json inspect
 ```
 
 ### Deep Research Workflow
@@ -827,18 +879,17 @@ python cli.py --cookies-json cookies.json inspect
 The CLI supports Gemini's Deep Research feature — an autonomous research agent that browses the web, analyzes sources, and produces a comprehensive report.
 
 ```sh
-# 1. Submit a research task. Prints both a chat ID and a research (task) ID
-python cli.py --cookies-json cookies.json research send --prompt "AI chip competition 2025"
+# 1. Submit a research task. Prints the chat ID to poll later.
+gemini-webapi --cookies-json cookies.json research send --prompt "AI chip competition 2025"
 
-# 2. Check progress. Pass --research-id for the actual task state - without it the chat
-#    cannot be told apart from the plan and confirmation replies, which arrive immediately
-python cli.py --cookies-json cookies.json research check c_abc123 --research-id 0f3d...
+# 2. Check progress until the report is attached
+gemini-webapi --cookies-json cookies.json research check c_abc123
 
-# 3. Fetch the full result
-python cli.py --cookies-json cookies.json research get c_abc123
+# 3. Fetch the full markdown report
+gemini-webapi --cookies-json cookies.json research get c_abc123
 
 # 4. Save result to a file
-python cli.py --cookies-json cookies.json research get c_abc123 --output report.md
+gemini-webapi --cookies-json cookies.json research get c_abc123 --output report.md
 ```
 
 ## References

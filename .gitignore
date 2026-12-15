@@ -207,3 +207,6 @@ temp/
 # Cookies and credentials
 cookies.json
 *.cookies
+
+# Node modules
+node_modules/

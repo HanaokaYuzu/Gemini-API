@@ -4,7 +4,6 @@ from collections.abc import Callable, Iterator
 from textwrap import shorten
 from typing import TYPE_CHECKING, Any, Optional
 
-from gemini_webapi.constants import Model
 from gemini_webapi.exceptions import (
     APIError,
     GeminiError,
@@ -15,6 +14,7 @@ from gemini_webapi.exceptions import (
 )
 from gemini_webapi.types import (
     AvailableModel,
+    DeepResearchDocument,
     DeepResearchPlan,
     DeepResearchResult,
     RPCData,
@@ -65,7 +65,7 @@ class ResearchMixin:
     async def _collect_research_output(self, chat: "ChatSession", prompt: str) -> "ModelOutput":
         """Send one turn of the research conversation and return its output.
 
-        Deep research is an ordinary multi-turn chat flagged `deep_research=True`, so the
+        Deep research is an ordinary multi-turn chat using `tool="deep_research"`, so the
         turn goes through `ChatSession.send_message` and inherits the account check,
         activity sync, retries and `last_output` bookkeeping of the normal generation path.
         Only the recovery below is research-specific: a research turn can land server-side
@@ -73,7 +73,7 @@ class ResearchMixin:
         """
         recoverable_error: GeminiError | APIError | None = None
         try:
-            output = await chat.send_message(prompt, deep_research=True)
+            output = await chat.send_message(prompt, tool="deep_research")
             # `generate_content` already assigned `chat.last_output`, advancing the session
             if output.deep_research_plan or (output.text or "").strip():
                 return output
@@ -100,7 +100,7 @@ class ResearchMixin:
         self,
         prompt: str,
         chat: Optional["ChatSession"] = None,
-        model: AvailableModel | Model | str | dict | None = None,
+        model: AvailableModel | str | None = None,
     ) -> DeepResearchPlan:
         """Send a deep research prompt and extract the plan Gemini proposes.
 
@@ -110,7 +110,7 @@ class ResearchMixin:
             Research topic or question.
         chat: `ChatSession`, optional
             Existing chat session to reuse.
-        model: `AvailableModel | str | dict`, optional
+        model: `AvailableModel | str`, optional
             Model to use for generation, by name or as a model from `list_models()`.
             Defaults to the account's default model.
 
@@ -129,7 +129,7 @@ class ResearchMixin:
             chat = self.start_chat(model=model)
 
         # No preflight gate here: `generate_content()` already checks the account status and
-        # syncs activity for every `deep_research=True` request.
+        # syncs activity for every `tool="deep_research"` request.
         output = await self._collect_research_output(chat, prompt)
 
         plan = output.deep_research_plan
@@ -189,6 +189,15 @@ class ResearchMixin:
         plan.cid = chat.cid or plan.cid
 
         return output
+
+    async def fetch_deep_research_document(
+        self, cid: str, limit: int = 10
+    ) -> DeepResearchDocument | None:
+        """Return the ready deep research report attached to a conversation, if any."""
+        output = await self.fetch_latest_chat_response(cid, limit=limit, match=_has_report)
+        if output and (document := output.deep_research_document) and document.ready:
+            return document
+        return None
 
     async def wait_for_deep_research(
         self,
@@ -267,7 +276,7 @@ class ResearchMixin:
         prompt: str,
         poll_interval: float = 10.0,
         timeout: float = 600.0,
-        model: AvailableModel | Model | str | dict | None = None,
+        model: AvailableModel | str | None = None,
         chat: Optional["ChatSession"] = None,
     ) -> DeepResearchResult:
         """Run a full deep research cycle: plan → confirm → wait → result.
@@ -286,7 +295,7 @@ class ResearchMixin:
         timeout: `float`, optional
             Maximum seconds to wait. Default 600. Reports commonly take 5-10 minutes, so
             raise this for broad topics.
-        model: `AvailableModel | str | dict`, optional
+        model: `AvailableModel | str`, optional
             Model to use, by name or as a model from `list_models()`. Ignored if `chat`
             is given, which carries its own model.
         chat: `ChatSession`, optional

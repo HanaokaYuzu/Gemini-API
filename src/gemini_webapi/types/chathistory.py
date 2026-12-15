@@ -22,6 +22,7 @@ class ChatTurn(BaseModel):
     role: str
     text: str
     model_output: ModelOutput | None = None
+    model_id: str | None = None
 
     def __str__(self) -> str:
         return f"{self.role.upper()}: {shorten(self.text, width=100)}"

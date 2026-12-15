@@ -2,12 +2,27 @@
 
 from .candidate import Candidate
 from .citation import Citation
-from .gem import Gem, GemJar
+from .skill import Skill, SkillJar
 from .grpc import RPCData
-from .image import Image, WebImage, GeneratedImage
+from .image import Image, WebImage, GeneratedImage, GeneratedGif
 from .video import Video, GeneratedVideo, GeneratedMedia
+from .artifact import CanvasArtifact
 from .modeloutput import ModelOutput
 from .availablemodel import AvailableModel
+from .thinking import ThinkingLevel
+from .media import (
+    ImageAspectRatio,
+    ImageFormat,
+    ImageOptions,
+    MediaTool,
+    MusicDuration,
+    MusicGenre,
+    MusicOptions,
+    MusicVocals,
+    VideoAspectRatio,
+    VideoFormat,
+    VideoOptions,
+)
 from .chatinfo import ChatInfo
 from .chathistory import ChatTurn, ChatHistory
 from .research import DeepResearchDocument, DeepResearchPlan

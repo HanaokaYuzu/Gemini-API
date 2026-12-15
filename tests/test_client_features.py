@@ -4,8 +4,8 @@ import os
 import unittest
 from pathlib import Path
 
-from gemini_webapi import Gem, GeminiClient, logger, set_log_level
-from gemini_webapi.constants import AccountStatus, Model, warn_deprecated_model
+from gemini_webapi import GeminiClient, logger, set_log_level
+from gemini_webapi.constants import AccountStatus
 from gemini_webapi.exceptions import AuthError, ModelInvalidError, UsageLimitExceededError
 from gemini_webapi.types import AvailableModel
 
@@ -112,24 +112,6 @@ class TestGeminiClient(unittest.IsolatedAsyncioTestCase):
         logger.debug(response.text)
 
     @logger.catch(reraise=True)
-    async def test_deprecated_model_enum(self):
-        """A `Model` member still works, mapped onto this account's models, and warns once."""
-        warn_deprecated_model.cache_clear()
-        messages: list[str] = []
-        sink = logger.add(lambda m: messages.append(m.record["message"]), level="WARNING")
-        try:
-            response = await self.geminiclient.generate_content(
-                "1+1=? Reply with the number only.",
-                model=Model.BASIC_FLASH,
-            )
-        finally:
-            logger.remove(sink)
-
-        assert response.text
-        assert any("deprecated `Model` enum" in message for message in messages), messages
-        logger.debug(response.text)
-
-    @logger.catch(reraise=True)
     async def test_switch_model(self):
         models = self.geminiclient.list_models()
         if not models:
@@ -177,7 +159,10 @@ class TestGeminiClient(unittest.IsolatedAsyncioTestCase):
 
     @logger.catch(reraise=True)
     async def test_image_generation(self):
-        response = await self.geminiclient.generate_content("Generate some pictures of cats")
+        response = await self.geminiclient.generate_content(
+            "Generate a picture of a cat",
+            tool="image",
+        )
         assert response.images
         logger.debug(response.text)
         for image in response.images:
@@ -186,8 +171,9 @@ class TestGeminiClient(unittest.IsolatedAsyncioTestCase):
     @logger.catch(reraise=True)
     async def test_video_generation(self):
         response = await self.geminiclient.generate_content(
-            "Generate a short video of a sunset over the beach",
+            "A short video of a sunset over the beach",
             model=self._pick_model("pro"),
+            tool="video",
         )
         assert response.videos
         logger.debug(response.text)
@@ -206,8 +192,9 @@ class TestGeminiClient(unittest.IsolatedAsyncioTestCase):
     @logger.catch(reraise=True)
     async def test_music_generation(self):
         response = await self.geminiclient.generate_content(
-            "Generate a 15-second pop music track",
+            "A 15-second pop music track",
             model=self._pick_model("pro"),
+            tool="music",
         )
         assert response.media
         logger.debug(response.text)
@@ -225,20 +212,12 @@ class TestGeminiClient(unittest.IsolatedAsyncioTestCase):
         response = await self.geminiclient.generate_content(
             "Design an application icon based on the provided image. Make it simple and modern.",
             files=["assets/banner.png"],
+            tool="image",
         )
         assert response.images
         logger.debug(response.text)
         for image in response.images:
             logger.debug(image)
-
-    @logger.catch(reraise=True)
-    async def test_generation_with_gem(self):
-        response = await self.geminiclient.generate_content(
-            "What's your system prompt?",
-            model=self._pick_model("flash"),
-            gem=Gem(id="coding-partner", name="Coding partner", predefined=True),
-        )
-        logger.debug(response.text)
 
     @logger.catch(reraise=True)
     async def test_thinking_model(self):

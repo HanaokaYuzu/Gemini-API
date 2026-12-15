@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import errno
 import functools
 import inspect
@@ -24,6 +25,7 @@ from gemini_webapi.exceptions import APIError, ImageGenerationError
 from .logger import logger
 
 _DELAY_FACTOR = 5
+_HTTP_4XX_RE = re.compile(r"\b(?:status(?:\s*code)?|http)[\s:]*4[0-9]{2}\b", re.IGNORECASE)
 
 T = TypeVar("T")
 
@@ -154,16 +156,15 @@ def _is_running_retryable(exc: Exception) -> bool:
 
     # 4. Inspect APIError
     if isinstance(exc, APIError):
-        # Client contract/usage errors should fail fast
-        if isinstance(exc, ImageGenerationError):
+        # Client contract/usage errors and explicitly non-retryable protocol
+        # failures should fail fast.
+        if isinstance(exc, ImageGenerationError) or not getattr(exc, "retryable", True):
             return False
         msg = str(exc)
         if msg.startswith("Invalid "):
             return False
         # Fallback string pattern in case status_code was not attached by third-party caller
-        return not bool(
-            re.search(r"\b(?:status(?:\s*code)?|http)[\s:]*4\d\d\b", msg, re.IGNORECASE)
-        )
+        return _HTTP_4XX_RE.search(msg) is None
 
     return False
 
@@ -251,7 +252,7 @@ async def _init_client(client: Any) -> None:
         return
 
     kwargs: dict[str, Any] = {}
-    try:
+    with contextlib.suppress(TypeError, ValueError):
         sig = inspect.signature(init_func)
         accepts_var_keyword = any(
             param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
@@ -280,9 +281,6 @@ async def _init_client(client: Any) -> None:
                     val = getattr(client, attr)
                     if val is not None:
                         kwargs[attr] = val
-    except (TypeError, ValueError):
-        pass
-
     await client.init(**kwargs)
 
 

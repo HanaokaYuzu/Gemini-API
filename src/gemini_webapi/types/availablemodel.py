@@ -1,14 +1,33 @@
-import contextlib
 import re
 from typing import Any
 
-import orjson as json
-from pydantic import BaseModel
+import msgspec
+from pydantic import BaseModel, Field, model_validator
 
-from gemini_webapi.constants import GRPC, MODEL_HEADER_KEY, build_model_header
+from gemini_webapi.constants import GRPC, MODEL_PREFIX_RE
 from gemini_webapi.utils.parsing import extract_json_from_response, get_nested_value
 
-_VERSION_RE = re.compile(r"(\d+)(?:\.\d+)?")
+_DISPLAY_VERSION_PREFIX_RE = re.compile(
+    r"^(?:gemini[\s-]+(?:[0-9]+(?:\.[0-9]+)?[\s-]+)?|[0-9]+(?:\.[0-9]+)?[\s-]+)",
+    re.IGNORECASE,
+)
+
+# Proto ``MODE_CATEGORY_*`` values observed in the live context frame:
+# Hydrogen -> 1, Neon -> 3, Carbon -> 8, adaptive Auto -> 6.
+# The live payload uses the same value as the model number, so that remains
+# the primary source and this map is only a fallback for manually built models.
+_MODE_CATEGORIES = {
+    "hydrogen": 1,
+    "neon": 3,
+    "carbon": 8,
+    "auto": 6,
+}
+_MODE_ALIASES_BY_NUMBER = {
+    1: ("hydrogen",),
+    3: ("neon",),
+    6: ("auto",),
+    8: ("carbon",),
+}
 
 
 class AvailableModel(BaseModel):
@@ -35,6 +54,9 @@ class AvailableModel(BaseModel):
         Internal proto field number.
     model_number: `int`
         Internal model number mirrored into generation request payloads.
+    mode_category: `int`
+        Web mode category sent in request field 80 (Hydrogen=1, Neon=3,
+        Carbon=8, Auto=4). ``0`` leaves the field out.
     is_available: `bool`, optional
         Whether this session may select the model. True for every model an account is shown;
         false for all but the default model of a guest session. Defaults to `True`.
@@ -50,36 +72,32 @@ class AvailableModel(BaseModel):
     capacity: int
     capacity_field: int = 12
     model_number: int = 1
+    mode_category: int = 0
     is_available: bool = True
     aliases: list[str] = []
+    slug: str = ""
+    capability_ids: list[int] = Field(default_factory=list)
+    thinking: bool = False
 
     def __str__(self) -> str:
         return self.model_name or self.display_name
+
+    @model_validator(mode="after")
+    def _fill_mode_category(self) -> "AvailableModel":
+        """Derive the web mode category for models built without ``from_rpc``."""
+        if not self.mode_category:
+            text = f"{self.model_name} {self.display_name} {self.slug}".lower()
+            for token, category in _MODE_CATEGORIES.items():
+                if token in text:
+                    self.mode_category = category
+                    break
+        return self
 
     def __repr__(self) -> str:
         return (
             f"AvailableModel(model_id={self.model_id!r}, "
             f"model_name={self.model_name!r}, description={self.description!r})"
         )
-
-    @property
-    def model_header(self) -> dict[str, str]:
-        """Dynamically build the request header for this model.
-
-        Returns
-        -------
-        `dict[str, str]`
-            A dictionary containing the required headers for model selection.
-
-        """
-        tail = f"null,{self.capacity}" if self.capacity_field == 13 else str(self.capacity)
-
-        return build_model_header(self.model_id, tail, self.model_number)
-
-    @property
-    def advanced_only(self) -> bool:
-        """Check if the model is restricted to Gemini Advanced/Plus tiers."""
-        return self.capacity != 1 or self.capacity_field != 12
 
     @staticmethod
     def compute_capacity(tier_flags: list, capability_flags: list) -> tuple[int, int]:
@@ -119,6 +137,8 @@ class AvailableModel(BaseModel):
         model_id: str,
         category_name: str,
         display_name: str,
+        slug: str = "",
+        model_number: int = 0,
     ) -> tuple[str, list[str]]:
         """Derive canonical `model_name` and lookup `aliases` dynamically and generically
         without hardcoded model or category names.
@@ -130,28 +150,32 @@ class AvailableModel(BaseModel):
 
         cat_clean = category_name.strip()
         disp_clean = display_name.strip()
+        slug_clean = slug.strip().lower()
 
-        match = _VERSION_RE.search(disp_clean)
-        major_ver = match.group(1) if match else None
+        for label in _MODE_ALIASES_BY_NUMBER.get(model_number, ()):
+            aliases_set.update({label, f"gemini-{label}"})
+
+        if slug_clean and (slug_short := MODEL_PREFIX_RE.sub("", slug_clean).strip("-")):
+            aliases_set.add(slug_short)
+            aliases_set.add(f"gemini-{slug_short}")
+
+        cat_slug = cat_clean.lower().replace(" ", "-")
         if cat_clean:
-            cat_slug = cat_clean.lower().replace(" ", "-")
             aliases_set.add(cat_clean.lower())
             aliases_set.add(cat_slug)
             aliases_set.add(f"gemini-{cat_slug}")
-            if major_ver:
-                aliases_set.add(f"gemini-{major_ver}-{cat_slug}")
 
-        if disp_clean:
-            disp_slug = disp_clean.lower().replace(" ", "-")
-            aliases_set.add(disp_clean.lower())
+        disp_base = _DISPLAY_VERSION_PREFIX_RE.sub("", disp_clean).strip()
+        if disp_base:
+            disp_slug = disp_base.lower().replace(" ", "-")
+            aliases_set.add(disp_base.lower())
             aliases_set.add(disp_slug)
             aliases_set.add(f"gemini-{disp_slug}")
 
         if cat_clean:
-            cat_slug = cat_clean.lower().replace(" ", "-")
             primary_name = f"gemini-{cat_slug}"
-        elif disp_clean:
-            disp_slug = disp_clean.lower().replace(" ", "-")
+        elif disp_base:
+            disp_slug = disp_base.lower().replace(" ", "-")
             primary_name = f"gemini-{disp_slug}"
         else:
             primary_name = f"gemini-{model_id}"
@@ -166,6 +190,7 @@ class AvailableModel(BaseModel):
         capacity: int = 1,
         capacity_field: int = 12,
         unavailable: bool = False,
+        slug: str = "",
     ) -> "AvailableModel | None":
         """Dynamically construct an :class:`AvailableModel` instance from a single model list item in RPC part_body[15].
 
@@ -206,7 +231,24 @@ class AvailableModel(BaseModel):
             model_id=model_id,
             category_name=category_name,
             display_name=display_name,
+            slug=slug,
+            model_number=model_number,
         )
+        raw_thinking = get_nested_value(model_data, [15])
+        if isinstance(raw_thinking, bool):
+            thinking = raw_thinking
+        else:
+            thinking = any(
+                token in f"{category_name} {display_name}".lower()
+                for token in ("neon", "thinking", "carbon")
+            )
+        mode_category = model_number if isinstance(model_number, int) and model_number > 0 else 0
+        if not mode_category:
+            mode_text = f"{category_name} {display_name} {slug}".lower()
+            mode_category = next(
+                (category for token, category in _MODE_CATEGORIES.items() if token in mode_text),
+                0,
+            )
 
         return cls(
             model_id=model_id,
@@ -216,44 +258,11 @@ class AvailableModel(BaseModel):
             capacity=capacity,
             capacity_field=capacity_field,
             model_number=model_number,
+            mode_category=mode_category,
             is_available=is_available,
             aliases=aliases,
-        )
-
-    @classmethod
-    def from_dict(cls, model_dict: dict) -> "AvailableModel":
-        """Construct an :class:`AvailableModel` from a custom dictionary."""
-        if "model_name" not in model_dict or "model_header" not in model_dict:
-            raise ValueError(
-                "When passing a custom model as a dictionary, 'model_name' and 'model_header' keys must be provided."
-            )
-
-        model_header = model_dict["model_header"]
-        if not isinstance(model_header, dict):
-            raise ValueError(
-                "When passing a custom model as a dictionary, 'model_header' must be a dictionary containing valid header strings."
-            )
-
-        model_name = str(model_dict["model_name"])
-        header_val = model_header.get(MODEL_HEADER_KEY, "")
-        model_id = ""
-        model_number = 1
-        if header_val:
-            with contextlib.suppress(Exception):
-                parsed = json.loads(header_val)
-                model_id = get_nested_value(parsed, [4], "")
-                if parsed and isinstance(parsed[-1], int):
-                    model_number = parsed[-1]
-        return cls(
-            model_id=model_id or "custom",
-            model_name=model_name,
-            display_name=str(model_dict.get("display_name", model_name)),
-            description=str(model_dict.get("description", "Custom model")),
-            capacity=int(model_dict.get("capacity", 1)),
-            capacity_field=int(model_dict.get("capacity_field", 12)),
-            model_number=model_number,
-            is_available=True,
-            aliases=[model_name.lower()],
+            slug=slug,
+            thinking=thinking,
         )
 
     @classmethod
@@ -282,7 +291,7 @@ class AvailableModel(BaseModel):
                 body_str = get_nested_value(part, [2])
                 if isinstance(body_str, str):
                     try:
-                        part_body = json.loads(body_str)
+                        part_body = msgspec.json.decode(body_str)
                     except Exception:
                         part_body = None
                 elif isinstance(body_str, list):

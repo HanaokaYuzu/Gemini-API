@@ -1,0 +1,1156 @@
+"""Offline tests for the processSession transport and model headers."""
+
+import asyncio
+import base64
+import hashlib
+import json
+import unittest
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock
+
+from curl_cffi.requests import AsyncSession, Cookies
+
+from gemini_webapi.client import GeminiClient
+from gemini_webapi.constants import Endpoint
+from gemini_webapi.exceptions import APIError
+from gemini_webapi.types.availablemodel import AvailableModel
+from gemini_webapi.types.thinking import ThinkingLevel, thinking_level_field
+from gemini_webapi.utils.media_tools import resolve_media_selection
+from gemini_webapi.utils.model_header import (
+    CLIENT_CAPABILITIES,
+    ModelHeaderContext,
+    build_model_header_bin,
+    build_model_header_json,
+    build_model_headers,
+)
+from gemini_webapi.utils.parsing import StreamingFrameParser, get_clean_text
+from gemini_webapi.utils.process_session import (
+    ProcessSessionClient,
+    _candidate_to_jspb,
+    _decode_frame,
+    _extract_sid,
+)
+from gemini_webapi.utils.protobuf import encode_message, get_path, get_string, parse_message
+
+
+class TestModelHeader(unittest.TestCase):
+    def _context(self) -> ModelHeaderContext:
+        return ModelHeaderContext(
+            model_id="95a4c0abcba24364",
+            model_number=8,
+            language="en-GB",
+            build_label="boq_gemini-web-uiserver_20261213.16_p0",
+            session_uuid="359D5237-CF72-480C-B8E7-2D164264D380",
+            timezone="Africa/Cairo",
+            capability_ids=list(CLIENT_CAPABILITIES),
+            slug="gemini-carbon",
+        )
+
+    def test_json_header_matches_captured_shape(self):
+        header = json.loads(build_model_header_json(self._context()))
+
+        assert header[0] == 1
+        assert header[4] is None
+        assert header[6] == "en-GB"
+        assert header[8] == CLIENT_CAPABILITIES
+        assert header[14] == 8
+        assert header[16] == "359D5237-CF72-480C-B8E7-2D164264D380"
+        assert header[17] == ["boq_gemini-web-uiserver_20261213.16_p0"]
+        assert header[24] == "gemini-carbon"
+        assert header[27] == "Africa/Cairo"
+        assert header[28] == [1, None, None, None, 1]
+
+    def test_binary_header_fields(self):
+        message = parse_message(base64.b64decode(build_model_header_bin(self._context())))
+
+        assert message[1] == 1
+        assert get_string(message, [5]) == "95a4c0abcba24364"
+        assert get_string(message, [7]) == "en-GB"
+        assert message[15] == 8
+        assert 16 not in message
+        assert get_string(message, [17]) == "359D5237-CF72-480C-B8E7-2D164264D380"
+        assert get_string(message, [28]) == "Africa/Cairo"
+        assert parse_message(message[29]) == {1: 1, 5: 1}
+        version = parse_message(message[20])
+        usage = parse_message(version[1])
+        timestamp = parse_message(version[2])
+        assert usage[1] >= 0
+        assert 0 <= usage[2] < 1_000_000_000
+        assert timestamp[1] > 0
+        assert timestamp[2] % 1_000_000 == 0
+        assert get_string(message, [20, 3]) == "Africa/Cairo"
+
+    def test_neon_header_matches_captured_pro_fields(self):
+        context = ModelHeaderContext(
+            model_id="e6fa609c3fa255c0",
+            model_number=3,
+            capacity=2,
+            thinking=True,
+            language="vi",
+            build_label="boq_gemini-web-uiserver_20261213.16_p0",
+            session_uuid="C8127A80-03BB-4A1D-AB71-CBD7930170B1",
+            timezone="Asia/Saigon",
+        )
+        json_header = json.loads(build_model_header_json(context))
+        binary = parse_message(base64.b64decode(build_model_header_bin(context)))
+
+        assert json_header[14] == 3
+        assert json_header[15] == 1
+        assert binary[12] == 2
+        assert binary[15] == 3
+        assert binary[16] == 1
+
+    def test_full_header_set_contains_webchannel_variants(self):
+        headers = build_model_headers(self._context())
+
+        assert "x-goog-ext-525001261-jspb" in headers
+        assert "x-goog-ext-525001261-bin" in headers
+        assert "x-goog-ext-525005358-bin" in headers
+        assert headers["x-goog-ext-73010989-bin"] == "CAA="
+        assert headers["x-goog-ext-73010990-bin"] == "CAAQABgA"
+
+    def test_binary_header_carries_thinking_level(self):
+        base = self._context()
+        for level, expected in ((1, 1), (4, 4), (2, 2)):
+            context = ModelHeaderContext(
+                model_id=base.model_id,
+                model_number=base.model_number,
+                capacity=base.capacity,
+                thinking=True,
+                thinking_level=level,
+                language=base.language,
+                build_label=base.build_label,
+                session_uuid=base.session_uuid,
+                timezone=base.timezone,
+                capability_ids=list(base.capability_ids),
+                slug=base.slug,
+            )
+            binary = parse_message(base64.b64decode(build_model_header_bin(context)))
+            assert binary[16] == expected
+
+
+class TestAvailableModelSlug(unittest.TestCase):
+    def test_slug_aliases_cover_carbon(self):
+        model = AvailableModel.from_rpc(
+            ["95a4c0abcba24364", "Carbon", "Gemini Carbon", 8],
+            slug="gemini-carbon",
+        )
+        assert model is not None
+        assert model.model_name == "gemini-carbon"
+        assert model.slug == "gemini-carbon"
+        assert "carbon" in model.aliases
+        assert "gemini-carbon" in model.aliases
+        assert not any("gemini-4-" in alias or alias.startswith("4-") for alias in model.aliases)
+
+    def test_display_name_prefix_is_removed_with_or_without_version(self):
+        for display_name in ("Pro", "3 Pro", "Gemini Pro", "Gemini 3 Pro"):
+            model = AvailableModel.from_rpc(
+                [
+                    "model-id",
+                    "",
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    False,
+                    "",
+                    1,
+                    "",
+                    display_name,
+                    "description",
+                    None,
+                    None,
+                    False,
+                    "",
+                    3,
+                ]
+            )
+            assert model is not None
+            assert model.model_name == "gemini-pro"
+
+    def test_slug_is_derived_when_bootstrap_has_no_list(self):
+        client = GeminiClient()
+        for name, expected in (
+            ("gemini-neon", "gemini-neon"),
+            ("gemini-hydrogen", "gemini-hydrogen"),
+        ):
+            model = AvailableModel(
+                model_id="x",
+                model_name=name,
+                display_name="Neon",
+                description="",
+                capacity=1,
+                model_number=3,
+            )
+            assert client._match_model_slug(model) == expected
+
+    def test_mode_category_is_derived_from_model_name(self):
+        for name, expected in (
+            ("gemini-hydrogen", 1),
+            ("gemini-neon", 3),
+            ("gemini-carbon", 8),
+            ("gemini-auto", 6),
+        ):
+            model = AvailableModel(
+                model_id="x",
+                model_name=name,
+                display_name=name,
+                description="",
+                capacity=1,
+                model_number=3,
+            )
+            assert model.mode_category == expected
+
+    def test_localized_auto_model_gets_live_mode_number_and_english_aliases(self):
+        model = AvailableModel.from_rpc(
+            [
+                "8c46e95b1a07cecc",
+                "Tự động",
+                "Thích ứng với nhu cầu của bạn",
+                None,
+                None,
+                None,
+                None,
+                False,
+                "",
+                1,
+                "Tự động",
+                "Tự động",
+                "Thích ứng với nhu cầu của bạn",
+                None,
+                None,
+                False,
+                "",
+                6,
+            ]
+        )
+        assert model is not None
+        assert model.mode_category == 6
+        assert model.thinking is False
+        assert "auto" in model.aliases
+        assert "gemini-auto" in model.aliases
+        client = GeminiClient()
+        client._model_slugs = ["gemini-3-auto"]
+        assert client._match_model_slug(model) == "gemini-auto"
+
+    def test_thinking_level_values_match_captured_web_enum(self):
+        assert thinking_level_field(ThinkingLevel.LOW) == 1
+        assert thinking_level_field("medium") == 4
+        assert thinking_level_field("high") == 2
+        assert thinking_level_field(None) == 1
+
+
+class TestProcessSessionParsing(unittest.TestCase):
+    def test_length_prefixed_json_frames_and_clean_text(self):
+        parser = StreamingFrameParser()
+        # Google counts the newline after the marker and the trailing newline
+        # in the frame length, as observed in live batchexecute responses.
+        assert parser.feed(")]}'\n\n7\n[1,2]\n5\n[3]\n") == [1, 2, 3]
+        parser.reset()
+        assert parser.feed(")]}'\n\n7\n[1") == []
+        assert parser.feed(",2]\n") == [1, 2]
+        assert get_clean_text("hello") == "hello"
+
+    def test_bind_sid_is_extracted(self):
+        text = '51\n[[0,["c","zGof3jzTxF8P-aDypeWF8w","",8,15,30000]]]\n'
+
+        assert _extract_sid(text) == "zGof3jzTxF8P-aDypeWF8w"
+
+    def test_frame_four_extracts_ids(self):
+        payload = (
+            "EpMBCAI6jgEKiwEIABIUChJyXzYzZDgyZDVkNjE4NzlmNTgicSJvEigKEmNfOGNhOGYxOGZi"
+            "NjZmOTdiNhIScl82M2Q4MmQ1ZDYxODc5ZjU4kgEScl82M2Q4MmQ1ZDYxODc5ZjU4qgEtCit"
+            "0OFpmV2Z6cmJyLVZPVzdvV0lLTERYMlFEeUh4aFh6RDdrZ3pfV29xVlRF"
+        )
+
+        event = _decode_frame([[4, [payload]]])
+
+        assert event is not None
+        assert event.cid == "c_8ca8f18fb66f97b6"
+        assert event.rid.startswith("r_")
+
+    def test_candidate_only_payload_does_not_derive_cid_from_rcid(self):
+        payload = encode_message({2: {7: {1: {4: {4: {5: {1: "rc_xyz", 2: {1: "hi"}}}}}}}})
+
+        event = _decode_frame([[5, [base64.b64encode(payload).decode()]]])
+
+        assert event is not None
+        assert event.cid == ""
+        assert event.rcid == "rc_xyz"
+        assert event.text == "hi"
+
+    def test_plain_rc_token_does_not_set_cid(self):
+        event = _decode_frame([[4, ["rc_123abc"]]])
+
+        assert event is not None
+        assert event.cid == ""
+        assert event.rcid == "rc_123abc"
+
+    def test_trailing_metadata_frame_with_only_token_and_ids_is_kept(self):
+        payload = encode_message(
+            {2: {7: {1: {4: {4: {2: {1: "c_abc", 2: "r_def"}, 26: "AwAAAAAAAAAQtok"}}}}}}
+        )
+
+        event = _decode_frame([[11, [base64.b64encode(payload).decode()]]])
+
+        assert event is not None
+        assert event.cid == "c_abc"
+        assert event.conversation_token == "AwAAAAAAAAAQtok"
+
+    def test_frame_five_extracts_text_and_model(self):
+        payload = encode_message(
+            {
+                2: {
+                    7: {
+                        1: {
+                            4: {
+                                4: {
+                                    5: {2: {1: "OK"}},
+                                    40: "cf41b0e0dd7d53e5",
+                                    43: "Hydrogen",
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        )
+
+        event = _decode_frame([[5, [base64.b64encode(payload).decode()]]])
+
+        assert event is not None
+        assert event.text == "OK"
+        assert event.model_id == "cf41b0e0dd7d53e5"
+        assert event.model_name == "Hydrogen"
+
+    def test_noop_frames_are_ignored(self):
+        assert _decode_frame([[1, ["noop"]]]) is None
+        assert _decode_frame([[2, ["CgA="]]]) is None
+
+    def test_completion_status_marks_event_done(self):
+        payload = encode_message(
+            {
+                2: {
+                    7: {
+                        1: {
+                            4: {
+                                4: {
+                                    5: {
+                                        1: "rc_abc",
+                                        2: {1: "done"},
+                                        9: {1: 2},
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        )
+
+        event = _decode_frame([[5, [base64.b64encode(payload).decode()]]])
+
+        assert event is not None
+        assert event.done is True
+        assert event.text == "done"
+
+    def test_completion_status_one_is_not_done(self):
+        payload = encode_message(
+            {
+                2: {
+                    7: {
+                        1: {
+                            4: {
+                                4: {
+                                    5: {
+                                        1: "rc_abc",
+                                        2: {1: "working"},
+                                        9: {1: 1},
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        )
+
+        event = _decode_frame([[5, [base64.b64encode(payload).decode()]]])
+
+        assert event is not None
+        assert event.done is False
+        assert event.text == "working"
+        assert event.candidate is not None
+        assert event.candidate[8] == [1]
+
+    def test_candidate_converted_to_jspb_shape(self):
+        payload = encode_message(
+            {
+                2: {
+                    7: {
+                        1: {
+                            4: {
+                                4: {
+                                    5: {
+                                        1: "rc_xyz",
+                                        2: {1: "HELLO"},
+                                        9: {1: 2},
+                                        13: {2: {1: {1: {1: "https://example.com/a.png"}}}},
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        )
+
+        event = _decode_frame([[5, [base64.b64encode(payload).decode()]]])
+
+        assert event is not None
+        assert event.rcid == "rc_xyz"
+        assert event.candidate is not None
+        assert event.candidate[0] == "rc_xyz"
+        assert event.candidate[1] == ["HELLO"]
+        assert event.candidate[12][1][0][0][0][0] == "https://example.com/a.png"
+        assert event.done is True
+
+        parsed = GeminiClient()._parse_candidate(event.candidate, "c_1", "r_1", "rc_xyz")
+        assert parsed[0] == "HELLO"
+        assert len(parsed[2]) == 1
+        assert parsed[2][0].url == "https://example.com/a.png"
+
+    def test_candidate_text_of_all_printable_proto_lengths_survives(self):
+        client = GeminiClient()
+        for length in (9, 10, 13, 32, 40, 100, 126):
+            text = "a" * length
+            candidate_message = parse_message(
+                encode_message({1: "rc_123", 2: {1: text}, 9: {1: 2}})
+            )
+            jspb = _candidate_to_jspb(candidate_message)
+            parsed = client._parse_candidate(jspb, "c_1", "r_1", "rc_123")
+            assert parsed[0] == text
+
+    def test_candidate_thoughts_of_printable_proto_length_survive(self):
+        client = GeminiClient()
+        thoughts = "t" * 32
+        candidate_message = parse_message(
+            encode_message({1: "rc_123", 2: {1: "hi"}, 9: {1: 2}, 38: {1: {1: thoughts}}})
+        )
+        jspb = _candidate_to_jspb(candidate_message)
+        parsed = client._parse_candidate(jspb, "c_1", "r_1", "rc_123")
+        assert parsed[1] == thoughts
+
+    def test_rotation_and_cc_refresh_do_not_change_botguard_identity(self):
+        client = GeminiClient(
+            cookies=(
+                "__Secure-1PSID=psid; __Secure-1PSIDTS=old-ts; "
+                "__Secure-1PSIDCC=old-cc; SAPISID=sapisid"
+            )
+        )
+        identity = client._botguard_identity()
+        client._cookies.set("__Secure-1PSIDTS", "new-ts", domain=".google.com", secure=True)
+        client._cookies.set("__Secure-1PSIDCC", "new-cc", domain=".google.com", secure=True)
+        header = client._cookie_header()
+        assert "__Secure-1PSIDTS=new-ts" in header
+        assert "__Secure-1PSIDCC=new-cc" in header
+        assert client._botguard_identity() == identity
+
+
+_USAGE_TEST_SIGNATURE = "2/AbCdEfGhIjKlMnOpQrStUvWxYz0123456789+/="
+_USAGE_TEST_JS_URL = (
+    "https://www.gstatic.com/bg3/boq-bard-web/islands/assets/UsagePageSurface-test.js"
+)
+_USAGE_TEST_PAGE_HTML = f'<link rel="modulepreload" href="{_USAGE_TEST_JS_URL}">'
+_USAGE_TEST_BUNDLE = (
+    "var P={kind:`PreloadableConcreteRequest`,params:{id:`"
+    f"{_USAGE_TEST_SIGNATURE}"
+    "`,metadata:{},name:`UsagePageQuery`,operationKind:`query`,text:null}};"
+)
+
+
+def _usage_response(status_code: int = 200, text: str = "") -> MagicMock:
+    response = MagicMock()
+    response.status_code = status_code
+    response.text = text
+    return response
+
+
+def _usage_payload() -> str:
+    return json.dumps(
+        [
+            {
+                "data": {
+                    "viewer": {
+                        "if_can_see_usage_limits": {
+                            "if_extra_usage_enabled": {
+                                "rpcs": {
+                                    "getUsageInfo": {
+                                        "useOverageAiCredits": False,
+                                        "advancedSettings": None,
+                                        "pools": [
+                                            {
+                                                "poolType": "GXU_FIVE_HOURLY",
+                                                "remainingCredits": "1111",
+                                            },
+                                            {
+                                                "poolType": "GXU_WEEKLY",
+                                                "remainingCredits": "2222",
+                                            },
+                                        ],
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                "path": [],
+            },
+            {
+                "data": {
+                    "viewer": {
+                        "if_can_see_usage_limits": {
+                            "rpcs": {
+                                "getUsageInfo": {
+                                    "subscriptionTier": "TIER1",
+                                    "pools": [
+                                        {
+                                            "poolType": "GXU_FIVE_HOURLY",
+                                            "percentageUsed": 0.29,
+                                            "gxu": {"windowRefreshesAt": "2026-12-14T23:35:48Z"},
+                                        },
+                                        {
+                                            "poolType": "GXU_WEEKLY",
+                                            "percentageUsed": 0.02130656,
+                                            "gxu": {"windowRefreshesAt": "2026-12-20T12:35:48Z"},
+                                        },
+                                    ],
+                                }
+                            }
+                        }
+                    }
+                },
+                "path": [],
+            },
+        ]
+    )
+
+
+class TestLiveUsageInfo(unittest.IsolatedAsyncioTestCase):
+    async def test_fetch_usage_info_discovers_live_signature_and_parses_pools(self):
+        client = GeminiClient()
+        requested: list[str] = []
+
+        async def fake_get(url: str, **kwargs: Any) -> MagicMock:
+            requested.append(url)
+            if url == Endpoint.USAGE_PAGE:
+                return _usage_response(200, _USAGE_TEST_PAGE_HTML)
+            if url == _USAGE_TEST_JS_URL:
+                return _usage_response(200, _USAGE_TEST_BUNDLE)
+            if url == Endpoint.GRAPHQL_USAGE:
+                return _usage_response(200, _usage_payload())
+            raise AssertionError(f"unexpected URL: {url}")
+
+        session = MagicMock(spec=AsyncSession)
+        session.get = AsyncMock(side_effect=fake_get)
+        client.client = session
+
+        usage = await client.fetch_usage_info()
+
+        assert requested == [
+            Endpoint.USAGE_PAGE,
+            _USAGE_TEST_JS_URL,
+            Endpoint.GRAPHQL_USAGE,
+        ]
+        assert session.get.await_args is not None
+        kwargs = session.get.await_args.kwargs
+        assert session.get.await_args.args[0] == Endpoint.GRAPHQL_USAGE
+        assert kwargs["params"]["query_signature"] == _USAGE_TEST_SIGNATURE
+        assert kwargs["headers"]["Sec-Fetch-Mode"] == "cors"
+        assert kwargs["headers"]["x-goog-ext-525001261-bin"]
+        variables = json.loads(kwargs["params"]["variables"])
+        assert variables["includeUsageLimits"] is True
+        assert usage["subscription_tier"] == "TIER1"
+        assert usage["use_overage_ai_credits"] is False
+        assert usage["pools"][0]["window"] == "current_5h"
+        assert usage["pools"][0]["usage_percentage"] == 29
+        assert usage["pools"][0]["remaining_credits"] == "1111"
+        assert usage["pools"][0]["window_refreshes_at"] == "2026-12-14T23:35:48Z"
+        assert usage["pools"][1]["remaining_credits"] == "2222"
+        assert client.usage_info == usage
+
+    async def test_fetch_usage_info_ignores_untrusted_asset_urls(self):
+        client = GeminiClient()
+
+        async def fake_get(url: str, **kwargs: Any) -> MagicMock:
+            if url == Endpoint.USAGE_PAGE:
+                return _usage_response(
+                    200, '<script src="https://evil.example/UsagePageSurface.js"></script>'
+                )
+            raise AssertionError(f"unexpected URL: {url}")
+
+        session = MagicMock(spec=AsyncSession)
+        session.get = AsyncMock(side_effect=fake_get)
+        client.client = session
+
+        raised: APIError | None = None
+        try:
+            await client.fetch_usage_info()
+        except APIError as exc:
+            raised = exc
+
+        assert raised is not None
+        assert session.get.await_count == 1
+
+    async def test_fetch_usage_info_refreshes_changed_signature(self):
+        client = GeminiClient()
+        old_signature = "2/OldSignatureAbCdEfGhIjKlMnOpQrStUv="
+        page_calls = 0
+        graphql_calls = 0
+
+        async def fake_get(url: str, **kwargs: Any) -> MagicMock:
+            nonlocal page_calls, graphql_calls
+            if url == Endpoint.USAGE_PAGE:
+                page_calls += 1
+                return _usage_response(200, _USAGE_TEST_PAGE_HTML)
+            if url == _USAGE_TEST_JS_URL:
+                signature = old_signature if page_calls == 1 else _USAGE_TEST_SIGNATURE
+                bundle = (
+                    "params:{id:`"
+                    f"{signature}"
+                    "`,metadata:{},name:`UsagePageQuery`,operationKind:`query`,"
+                    "text:null}"
+                )
+                return _usage_response(200, bundle)
+            if url == Endpoint.GRAPHQL_USAGE:
+                graphql_calls += 1
+                if graphql_calls == 1:
+                    return _usage_response(400, "stale query signature")
+                return _usage_response(200, _usage_payload())
+            raise AssertionError(f"unexpected URL: {url}")
+
+        session = MagicMock(spec=AsyncSession)
+        session.get = AsyncMock(side_effect=fake_get)
+        client.client = session
+
+        usage = await client.fetch_usage_info()
+
+        assert usage["subscription_tier"] == "TIER1"
+        assert page_calls == 2
+        graphql_calls_list = [
+            call for call in session.get.await_args_list if call.args[0] == Endpoint.GRAPHQL_USAGE
+        ]
+        assert len(graphql_calls_list) == 2
+        assert [call.kwargs["params"]["query_signature"] for call in graphql_calls_list] == [
+            old_signature,
+            _USAGE_TEST_SIGNATURE,
+        ]
+
+
+class TestProcessSessionAuth(unittest.TestCase):
+    def test_authorization_uses_sapisid_hash(self):
+        client = MagicMock(spec=AsyncSession)
+        jar = Cookies()
+        jar.set("SAPISID", "sapisid", domain=".google.com", secure=True)
+        jar.set("__Secure-1PAPISID", "one", domain=".google.com", secure=True)
+        client.cookies = jar
+        session = ProcessSessionClient(
+            client,
+            language="en",
+            build_label="build",
+            server_token="server-token",
+            api_key="api-key",
+            w3yyqf="100993285818414993121",
+        )
+
+        auth = session._authorization()
+
+        assert auth.startswith("SAPISIDHASH ")
+        assert "SAPISID1PHASH " in auth
+        assert "SAPISID3PHASH" not in auth
+        timestamp, digest = auth.split(" ", 1)[1].split(" ", 1)[0].split("_")[:2]
+        expected = hashlib.sha1(
+            f"100993285818414993121 {timestamp} sapisid https://gemini.google.com".encode()
+        ).hexdigest()
+        assert digest == expected
+
+    def test_authorization_is_empty_for_guest_sessions(self):
+        client = MagicMock(spec=AsyncSession)
+        client.cookies = Cookies()
+        session = ProcessSessionClient(
+            client,
+            language="en",
+            build_label="build",
+            server_token="server-token",
+            api_key="api-key",
+        )
+
+        assert session._authorization() == ""
+
+
+class _FakeStreamResponse:
+    status_code = 200
+    status = 200
+
+    def __init__(self, chunks: list[bytes] | None = None):
+        self.headers: dict[str, str] = {}
+        self.chunks = chunks or []
+
+    def aiter_content(self):
+        async def gen():
+            for chunk in self.chunks:
+                yield chunk
+
+        return gen()
+
+
+class _FakeStreamContext:
+    def __init__(self, response: _FakeStreamResponse | None = None):
+        self.response = response or _FakeStreamResponse()
+
+    async def __aenter__(self):
+        return self.response
+
+    async def __aexit__(self, *args):
+        return False
+
+
+class TestProcessSessionStreamTimeouts(unittest.IsolatedAsyncioTestCase):
+    async def test_timeout_before_done_is_retryable(self):
+        class HangingResponse(_FakeStreamResponse):
+            def aiter_content(self):
+                async def gen():
+                    await asyncio.sleep(10)
+                    yield b""
+
+                return gen()
+
+        client = MagicMock(spec=AsyncSession)
+        jar = Cookies()
+        jar.set("SAPISID", "sapisid", domain=".google.com", secure=True)
+        client.cookies = jar
+        session = ProcessSessionClient(
+            client,
+            language="en",
+            build_label="build",
+            server_token="server-token",
+            api_key="api-key",
+            process_session_base_url="https://geminiweb-pa.clients6.google.com",
+        )
+        session.open_stream = AsyncMock(  # type: ignore[method-assign]
+            return_value=_FakeStreamContext(HangingResponse())
+        )
+        session._finish_stream = AsyncMock()  # type: ignore[method-assign]
+
+        raised: APIError | None = None
+        try:
+            async for _ in session.stream(first_frame_timeout=0.01, idle_timeout=0.01):
+                pass
+        except APIError as exc:
+            raised = exc
+        assert raised is not None
+        assert raised.retryable is True
+        assert "timed out" in str(raised)
+
+
+class TestProcessSessionPayloads(unittest.TestCase):
+    def _session(self) -> ProcessSessionClient:
+        client = MagicMock(spec=AsyncSession)
+        jar = Cookies()
+        jar.set("SAPISID", "sapisid", domain=".google.com", secure=True)
+        client.cookies = jar
+        return ProcessSessionClient(
+            client,
+            language="vi",
+            build_label="build",
+            server_token="server-token",
+            api_key="api-key",
+            process_session_base_url="https://geminiweb-pa.clients6.google.com",
+        )
+
+    def test_context_payload_matches_captured_fields(self):
+        session = self._session()
+        model = AvailableModel(
+            model_id="cf41b0e0dd7d53e5",
+            model_name="gemini-hydrogen",
+            display_name="Hydrogen",
+            description="",
+            capacity=1,
+            model_number=6,
+            slug="gemini-hydrogen",
+        )
+
+        message = parse_message(session._context_payload(model, None, False, "low"))
+
+        assert get_string(message, [1, 1, 2]) == "cf41b0e0dd7d53e5"
+        assert get_string(message, [1, 1, 3]) == "vi"
+        assert get_path(message, [1, 2]) == 0
+        assert get_path(message, [1, 1, 5]) == {1: 1, 5: 1}
+        conversation = get_path(message, [1, 8, 5, 1])
+        assert get_path(conversation, [7]) == {1: 0}
+        assert conversation[8] == 1
+        assert get_path(conversation, [18, 1, 1]) == 0
+        assert get_path(conversation, [23, 8]) == {1: 1, 5: 1}
+        assert conversation[31] == bytes([4, 27, 28, 16, 19, 12])
+        assert get_string(conversation, [60]) == get_string(message, [1, 1, 4])
+        assert conversation[80] == 1  # Hydrogen -> MODE_CATEGORY_FAST
+        assert conversation[81] == 1  # low -> THINKING_LEVEL_STANDARD
+
+    def test_thinking_levels_map_to_request_field_81(self):
+        session = self._session()
+        model = AvailableModel(
+            model_id="e6fa609c3fa255c0",
+            model_name="gemini-neon",
+            display_name="Neon",
+            description="",
+            capacity=2,
+            model_number=3,
+            slug="gemini-neon",
+            thinking=True,
+        )
+
+        for level, expected in (("low", 1), ("medium", 4), ("high", 2), (None, 1)):
+            message = parse_message(session._context_payload(model, None, False, level))
+            conversation = get_path(message, [1, 8, 5, 1])
+            assert conversation[80] == 3  # Neon -> MODE_CATEGORY_PRO
+            assert conversation[81] == expected
+
+    def test_invalid_thinking_level_is_rejected(self):
+        session = self._session()
+        model = AvailableModel(
+            model_id="e6fa609c3fa255c0",
+            model_name="gemini-neon",
+            display_name="Neon",
+            description="",
+            capacity=2,
+            model_number=3,
+        )
+
+        raised = False
+        try:
+            session._context_payload(model, None, False, "extreme")
+        except ValueError:
+            raised = True
+        assert raised
+
+    def test_context_payload_marks_existing_chat(self):
+        session = self._session()
+        model = AvailableModel(
+            model_id="cf41b0e0dd7d53e5",
+            model_name="gemini-hydrogen",
+            display_name="Hydrogen",
+            description="",
+            capacity=1,
+            model_number=6,
+        )
+
+        message = parse_message(
+            session._context_payload(
+                model,
+                ["c_abc", "r_def", "rc_ghi"],
+                False,
+                "low",
+                turn_index=1,
+                conversation_token="tok123",
+            )
+        )
+        conversation = get_path(message, [1, 8, 5, 1])
+
+        assert get_path(conversation, [18, 1, 1]) == 1
+        assert get_string(conversation, [72, 1]) == "c_abc"
+        assert get_string(conversation, [72, 8]) == "tok123"
+
+    def test_prompt_and_end_payloads(self):
+        session = self._session()
+
+        prompt = parse_message(session._prompt_payload("hello"))
+        assert get_path(prompt, [2, 1]) == 1
+        assert get_string(prompt, [2, 9, 1]) == "hello"
+
+        end = parse_message(session._end_payload())
+        assert get_path(end, [4, 1]) == 1
+
+    def test_send_context_posts_single_context_frame(self):
+        session = self._session()
+        session.sid = "SID"
+        session.gsessionid = "gsession"
+        session._closed = False
+        model = AvailableModel(
+            model_id="cf41b0e0dd7d53e5",
+            model_name="gemini-hydrogen",
+            display_name="Hydrogen",
+            description="",
+            capacity=1,
+            model_number=1,
+            slug="gemini-hydrogen",
+        )
+        response = MagicMock()
+        response.status_code = 200
+        response.text = "8\n[0,0,7]\n"
+        session.client.post = AsyncMock(return_value=response)
+
+        asyncio.run(session.send_context(model, None))
+
+        assert session.client.post.await_args is not None
+        kwargs = session.client.post.await_args.kwargs
+        data = kwargs["data"]
+        assert kwargs["params"]["AID"] == "0"
+        assert data["count"] == "1"
+        assert data["ofs"] == "0"
+        assert "req1___data__" not in data
+        context = parse_message(base64.b64decode(data["req0___data__"]))
+        assert get_string(context, [1, 1, 2]) == "cf41b0e0dd7d53e5"
+        assert get_path(context, [1, 8, 5, 4])
+
+        session.client.post.reset_mock()
+        session._last_aid = 9
+        asyncio.run(session.send_end())
+        assert session.client.post.await_args is not None
+        end_kwargs = session.client.post.await_args.kwargs
+        assert end_kwargs["params"]["AID"] == "9"
+        assert end_kwargs["data"]["ofs"] == "2"
+        assert base64.b64decode(end_kwargs["data"]["req0___data__"]) == session._end_payload()
+
+    def test_stream_posts_prompt_after_opening_stream(self):
+        session = self._session()
+        session.sid = "SID"
+        session.gsessionid = "gsession"
+        session._closed = False
+        response = MagicMock()
+        response.status_code = 200
+        response.text = "8\n[0,0,7]\n"
+        session.client.post = AsyncMock(return_value=response)
+        session.open_stream = AsyncMock(return_value=_FakeStreamContext())
+        prompt_payload = session.prompt_payload("hello")
+
+        async def collect():
+            return [event async for event in session.stream(prompt_payload=prompt_payload)]
+
+        assert asyncio.run(collect()) == []
+        calls = session.client.post.await_args_list
+        assert len(calls) == 3
+        prompt_kwargs = calls[0].kwargs
+        assert prompt_kwargs["params"]["AID"] == "0"
+        assert prompt_kwargs["data"]["count"] == "1"
+        assert prompt_kwargs["data"]["ofs"] == "1"
+        assert base64.b64decode(prompt_kwargs["data"]["req0___data__"]) == prompt_payload
+        end_kwargs = calls[1].kwargs
+        assert end_kwargs["params"]["AID"] == "0"
+        assert end_kwargs["data"]["ofs"] == "2"
+        assert base64.b64decode(end_kwargs["data"]["req0___data__"]) == session._end_payload()
+
+    def test_stream_collects_trailing_conversation_token_after_done(self):
+        session = self._session()
+        session.sid = "SID"
+        session.gsessionid = "gsession"
+        session._closed = False
+        response = MagicMock()
+        response.status_code = 200
+        response.text = "8\n[0,0,7]\n"
+        session.client.post = AsyncMock(return_value=response)
+        done_payload = encode_message(
+            {2: {7: {1: {4: {4: {5: {1: "rc_1", 2: {1: "4"}, 9: {1: 2}}}}}}}}
+        )
+        token_payload = encode_message(
+            {2: {7: {1: {4: {4: {2: {1: "c_1", 2: "r_1"}, 26: "AwAAAAAAAAAQtok"}}}}}}
+        )
+        frame1 = json.dumps([[10, [base64.b64encode(done_payload).decode()]]]).encode()
+        frame2 = json.dumps([[11, [base64.b64encode(token_payload).decode()]]]).encode()
+        chunk = f"{len(frame1)}\n".encode() + frame1 + f"{len(frame2)}\n".encode() + frame2
+        session.open_stream = AsyncMock(
+            return_value=_FakeStreamContext(_FakeStreamResponse([chunk]))
+        )
+
+        async def collect():
+            return [event async for event in session.stream()]
+
+        events = asyncio.run(collect())
+        assert [event.seq for event in events] == [10, 11]
+        assert events[0].done is True
+        assert events[1].conversation_token == "AwAAAAAAAAAQtok"
+        calls = session.client.post.await_args_list
+        assert len(calls) >= 1
+        assert calls[0].kwargs["params"]["AID"] == "11"
+        assert calls[0].kwargs["data"]["ofs"] == "2"
+
+    def test_stream_tracks_aid_across_ignored_frames(self):
+        session = self._session()
+        session.sid = "SID"
+        session.gsessionid = "gsession"
+        session._closed = False
+        response = MagicMock()
+        response.status_code = 200
+        response.text = "8\n[0,0,7]\n"
+        session.client.post = AsyncMock(return_value=response)
+        done_payload = encode_message(
+            {2: {7: {1: {4: {4: {5: {1: "rc_1", 2: {1: "4"}, 9: {1: 2}}}}}}}}
+        )
+        frame1 = json.dumps([[10, [base64.b64encode(done_payload).decode()]]]).encode()
+        frame2 = json.dumps([[15, ["noop"]]]).encode()
+        chunk = f"{len(frame1)}\n".encode() + frame1 + f"{len(frame2)}\n".encode() + frame2
+        session.open_stream = AsyncMock(
+            return_value=_FakeStreamContext(_FakeStreamResponse([chunk]))
+        )
+
+        async def collect():
+            return [event async for event in session.stream()]
+
+        events = asyncio.run(collect())
+        assert [event.seq for event in events] == [10]
+        calls = session.client.post.await_args_list
+        assert len(calls) >= 1
+        assert calls[0].kwargs["params"]["AID"] == "15"
+        assert calls[0].kwargs["data"]["ofs"] == "2"
+
+    def test_connect_parses_bind_response(self):
+        session = self._session()
+        response = MagicMock()
+        response.status_code = 200
+        response.text = '51\n[[0,["c","SID-123","",8,15,30000]]]\n'
+        response.headers = {"x-http-session-id": "gsession-123"}
+        session.client.post = AsyncMock(return_value=response)
+        model = AvailableModel(
+            model_id="cf41b0e0dd7d53e5",
+            model_name="gemini-hydrogen",
+            display_name="Hydrogen",
+            description="",
+            capacity=1,
+            model_number=6,
+        )
+
+        asyncio.run(session.connect(model))
+
+        assert session.sid == "SID-123"
+        assert session.gsessionid == "gsession-123"
+        assert session.connected
+
+    def test_prompt_payload_carries_skill_ids_and_attachments(self):
+        session = self._session()
+        prompt = parse_message(
+            session._prompt_payload(
+                "@skill hi",
+                attachments=[
+                    {
+                        "url": "https://example.com/a",
+                        "filename": "a.txt",
+                        "mime_type": "text/plain",
+                        "uuid": "att-1",
+                    }
+                ],
+                skill_ids=["skill-1", "skill-2"],
+            )
+        )
+
+        assert get_string(prompt, [2, 9, 1]) == "@skill hi"
+        resources = get_path(prompt, [2, 9, 3])
+        assert resources[1] == [b"skill-1", b"skill-2"]
+        assert get_string(resources, [3, 2]) == "a.txt"
+
+    def test_context_payload_marks_deep_research(self):
+        session = self._session()
+        model = AvailableModel(
+            model_id="e6fa609c3fa255c0",
+            model_name="gemini-neon",
+            display_name="Neon",
+            description="",
+            capacity=2,
+            model_number=3,
+            slug="gemini-neon",
+        )
+
+        message = parse_message(
+            session._context_payload(
+                model,
+                None,
+                False,
+                "low",
+                media_selection=resolve_media_selection("deep_research"),
+            )
+        )
+        conversation = get_path(message, [1, 8, 5, 1])
+
+        assert get_path(message, [1, 1, 5])[3] == b"\x01"
+        assert get_path(conversation, [1, 10])[7] == b""
+        assert conversation[50] == 1
+        assert get_path(conversation, [55, 1, 1])[1] == b"\x01"
+        assert get_path(conversation, [56])[1] == b"\x01"
+        assert get_path(conversation, [23, 8])[3] == b"\x01"
+
+    def test_localized_auto_model_uses_live_mode_category_field_80(self):
+        session = self._session()
+        model = AvailableModel.from_rpc(
+            [
+                "8c46e95b1a07cecc",
+                "Tự động",
+                "Thích ứng với nhu cầu của bạn",
+                None,
+                None,
+                None,
+                None,
+                False,
+                "",
+                1,
+                "Tự động",
+                "Tự động",
+                "Thích ứng với nhu cầu của bạn",
+                None,
+                None,
+                False,
+                "",
+                6,
+            ]
+        )
+        assert model is not None
+
+        message = parse_message(session._context_payload(model, None, False, None))
+        conversation = get_path(message, [1, 8, 5, 1])
+
+        assert conversation[80] == 6
+
+    def test_send_context_deep_research_and_prompt_use_live_sequence(self):
+        session = self._session()
+        session.sid = "SID"
+        session.gsessionid = "gsession"
+        session._closed = False
+        model = AvailableModel(
+            model_id="e6fa609c3fa255c0",
+            model_name="gemini-neon",
+            display_name="Neon",
+            description="",
+            capacity=2,
+            model_number=3,
+            slug="gemini-neon",
+        )
+        response = MagicMock()
+        response.status_code = 200
+        response.text = "8\n[0,0,7]\n"
+        session.client.post = AsyncMock(return_value=response)
+
+        asyncio.run(
+            session.send_context(
+                model,
+                None,
+                media_selection=resolve_media_selection("deep_research"),
+            )
+        )
+
+        assert session.client.post.await_args is not None
+        context_kwargs = session.client.post.await_args.kwargs
+        assert context_kwargs["params"]["AID"] == "0"
+        assert context_kwargs["data"]["ofs"] == "0"
+        context = parse_message(base64.b64decode(context_kwargs["data"]["req0___data__"]))
+        assert get_path(context, [1, 8, 5, 1])[50] == 1
+
+        session.client.post.reset_mock()
+        session.open_stream = AsyncMock(return_value=_FakeStreamContext())
+        prompt_payload = session.prompt_payload("hello")
+
+        async def collect():
+            return [event async for event in session.stream(prompt_payload=prompt_payload)]
+
+        assert asyncio.run(collect()) == []
+        first = session.client.post.await_args_list[0].kwargs
+        assert first["params"]["AID"] == "0"
+        assert first["data"]["ofs"] == "1"
+        assert base64.b64decode(first["data"]["req0___data__"]) == prompt_payload
