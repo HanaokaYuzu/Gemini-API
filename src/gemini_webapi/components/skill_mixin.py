@@ -53,7 +53,7 @@ def _as_list(value: Any) -> list[Any]:
 def _skill_slug(name: str) -> str:
     """Normalize a skill name the way the live editor does."""
     normalized = unicodedata.normalize("NFKD", name.strip().lower())
-    normalized = normalized.replace("đ", "d")
+    normalized = normalized.replace("\u0111", "d")
     normalized = "".join(ch for ch in normalized if not unicodedata.combining(ch))
     slug = _SKILL_SLUG_INVALID_RE.sub("-", normalized).strip("-")
     return slug or "skill"

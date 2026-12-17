@@ -52,8 +52,8 @@ def _raises(exc_type):
 def _model() -> AvailableModel:
     return AvailableModel(
         model_id="8c46e95b1a07cecc",
-        model_name="gemini-tu-dong",
-        display_name="Tự động",
+        model_name="gemini-auto",
+        display_name="Auto",
         description="",
         capacity=2,
         model_number=6,
@@ -176,7 +176,7 @@ class TestMediaToolPayload(unittest.TestCase):
         assert get_string(meta, [1]) == "A red apple"
         options = get_path(meta, [10, 7])
         assert parse_message(options[2]) == {2: b"16:9", 3: 1}
-        assert options[11] == 2
+        assert options[11] == 3
         assert conv[55] == b""
         f56 = parse_message(conv[56])
         assert f56[1] == bytes([63, 64])
@@ -185,7 +185,7 @@ class TestMediaToolPayload(unittest.TestCase):
         default_meta = parse_message(default_conv[1])
         default_opts = get_path(default_meta, [10, 7])
         assert set(default_opts) == {11}
-        assert default_opts[11] == 2
+        assert default_opts[11] == 3
         assert default_conv[55] == b""
         assert default_conv[56] == b""
 

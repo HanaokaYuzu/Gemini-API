@@ -9,6 +9,7 @@ from curl_cffi import CurlFollow, CurlHttpVersion
 from curl_cffi.requests import AsyncSession
 from curl_cffi.requests.exceptions import HTTPError
 from pydantic import BaseModel, ConfigDict
+from pydantic import Field as PydanticField
 
 from gemini_webapi.constants import BROWSER_TYPE, Headers, format_http_version
 from gemini_webapi.utils import logger
@@ -174,6 +175,10 @@ class GeneratedImage(Image):
     rid: str = ""
     rcid: str = ""
     image_id: str = ""
+    # Raw generated-image entry from the live candidate payload; used to build
+    # the same full-size request body the web UI sends.
+    raw_generation_data: Any = PydanticField(default=None, exclude=True, repr=False)
+    raw_generation_index: int = PydanticField(default=0, exclude=True, repr=False)
 
     # @override
     async def _perform_save(
@@ -213,6 +218,8 @@ class GeneratedImage(Image):
                         rid=self.rid,
                         rcid=self.rcid,
                         image_id=self.image_id,
+                        image_data=self.raw_generation_data,
+                        image_index=self.raw_generation_index,
                     )
                     if original_url:
                         req_url = f"{original_url}=d-I?alr=yes"
@@ -242,6 +249,12 @@ class GeneratedImage(Image):
             self.url += "=s1024-rj"
 
         return await super()._perform_save(req_client, path_obj, filename, verbose)
+
+    async def edit(self, prompt: str, **kwargs) -> Any:
+        """Edit this generated image in the live conversation via the D3d6bb RPC."""
+        if self.client_ref is None:
+            raise ValueError("This generated image is not attached to a GeminiClient.")
+        return await self.client_ref.edit_image(prompt, self, **kwargs)
 
 
 class GeneratedGif(GeneratedImage):

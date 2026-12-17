@@ -12,7 +12,7 @@ from curl_cffi.requests import AsyncSession, Cookies
 
 from gemini_webapi.client import GeminiClient
 from gemini_webapi.constants import Endpoint
-from gemini_webapi.exceptions import APIError
+from gemini_webapi.exceptions import APIError, TemporarilyBlockedError, UsageLimitExceededError
 from gemini_webapi.types.availablemodel import AvailableModel
 from gemini_webapi.types.thinking import ThinkingLevel, thinking_level_field
 from gemini_webapi.utils.media_tools import resolve_media_selection
@@ -29,6 +29,9 @@ from gemini_webapi.utils.process_session import (
     _candidate_to_jspb,
     _decode_frame,
     _extract_sid,
+    _extract_task_progress,
+    _parse_reset_time,
+    _raise_if_error,
 )
 from gemini_webapi.utils.protobuf import encode_message, get_path, get_string, parse_message
 
@@ -206,8 +209,8 @@ class TestAvailableModelSlug(unittest.TestCase):
         model = AvailableModel.from_rpc(
             [
                 "8c46e95b1a07cecc",
-                "Tự động",
-                "Thích ứng với nhu cầu của bạn",
+                "Auto",
+                "Adapts to your needs",
                 None,
                 None,
                 None,
@@ -215,9 +218,9 @@ class TestAvailableModelSlug(unittest.TestCase):
                 False,
                 "",
                 1,
-                "Tự động",
-                "Tự động",
-                "Thích ứng với nhu cầu của bạn",
+                "Auto",
+                "Auto",
+                "Adapts to your needs",
                 None,
                 None,
                 False,
@@ -792,7 +795,7 @@ class TestProcessSessionPayloads(unittest.TestCase):
         assert conversation[8] == 1
         assert get_path(conversation, [18, 1, 1]) == 0
         assert get_path(conversation, [23, 8]) == {1: 1, 5: 1}
-        assert conversation[31] == bytes([4, 27, 28, 16, 19, 12])
+        assert conversation[31] == bytes([4, 52, 27, 28, 48, 16, 19, 12, 41])
         assert get_string(conversation, [60]) == get_string(message, [1, 1, 4])
         assert conversation[80] == 1  # Hydrogen -> MODE_CATEGORY_FAST
         assert conversation[81] == 1  # low -> THINKING_LEVEL_STANDARD
@@ -1082,8 +1085,8 @@ class TestProcessSessionPayloads(unittest.TestCase):
         model = AvailableModel.from_rpc(
             [
                 "8c46e95b1a07cecc",
-                "Tự động",
-                "Thích ứng với nhu cầu của bạn",
+                "Auto",
+                "Adapts to your needs",
                 None,
                 None,
                 None,
@@ -1091,9 +1094,9 @@ class TestProcessSessionPayloads(unittest.TestCase):
                 False,
                 "",
                 1,
-                "Tự động",
-                "Tự động",
-                "Thích ứng với nhu cầu của bạn",
+                "Auto",
+                "Auto",
+                "Adapts to your needs",
                 None,
                 None,
                 False,
@@ -1154,3 +1157,531 @@ class TestProcessSessionPayloads(unittest.TestCase):
         assert first["params"]["AID"] == "0"
         assert first["data"]["ofs"] == "1"
         assert base64.b64decode(first["data"]["req0___data__"]) == prompt_payload
+
+
+class TestLivePayloadParity(unittest.TestCase):
+    def _session(self) -> ProcessSessionClient:
+        client = MagicMock(spec=AsyncSession)
+        jar = Cookies()
+        jar.set("SAPISID", "sapisid", domain=".google.com", secure=True)
+        client.cookies = jar
+        return ProcessSessionClient(
+            client,
+            language="vi",
+            build_label="build",
+            server_token="server-token",
+            api_key="api-key",
+            process_session_base_url="https://geminiweb-pa.clients6.google.com",
+        )
+
+    def _model(self) -> AvailableModel:
+        return AvailableModel(
+            model_id="8c46e95b1a07cecc",
+            model_name="gemini-auto",
+            display_name="Auto",
+            description="",
+            capacity=1,
+            model_number=6,
+            mode_category=6,
+        )
+
+    def test_edit_prompt_context_matches_captured_fields(self):
+        session = self._session()
+        message = parse_message(
+            session._context_payload(
+                self._model(),
+                ["c_abc", "r_def", "rc_ghi"],
+                False,
+                None,
+                prompt="Edited prompt",
+                edit=True,
+            )
+        )
+        conversation = get_path(message, [1, 8, 5, 1])
+        assert conversation[50] == 0
+        assert conversation[73] == 2
+        assert get_string(conversation, [3, 1]) == "c_abc"
+        assert parse_message(conversation[3])[2] == b""
+        assert 18 not in conversation
+        assert 72 not in conversation
+        assert get_string(conversation, [1, 1]) == "Edited prompt"
+        assert conversation[56] == b""
+
+    def test_edit_prompt_carries_target_parent_ids(self):
+        session = self._session()
+        message = parse_message(
+            session._context_payload(
+                self._model(),
+                ["c_abc", "r_def", "rc_ghi"],
+                False,
+                None,
+                prompt="Edited prompt",
+                edit=True,
+                edit_parent_rid="r_parent",
+                edit_parent_rcid="rc_parent",
+            )
+        )
+        conversation = get_path(message, [1, 8, 5, 1])
+        assert get_string(conversation, [3, 2]) == "r_parent"
+        assert get_string(conversation, [3, 3]) == "rc_parent"
+        assert conversation[73] == 2
+        assert 18 not in conversation
+
+    def test_edit_prompt_carries_in_memory_conversation_token(self):
+        session = self._session()
+        message = parse_message(
+            session._context_payload(
+                self._model(),
+                ["c_abc", "r_def", "rc_ghi"],
+                False,
+                None,
+                prompt="Edited prompt",
+                edit=True,
+                conversation_token="AwAAAAAAAAAQANM7",
+            )
+        )
+        conversation = get_path(message, [1, 8, 5, 1])
+        assert get_string(conversation, [3, 10]) == "AwAAAAAAAAAQANM7"
+
+    def test_task_mode_context_matches_captured_fields(self):
+        session = self._session()
+        hydrogen = AvailableModel(
+            model_id="56fdd199312815e2",
+            model_name="gemini-4-hydrogen",
+            display_name="4 Hydrogen",
+            description="",
+            capacity=1,
+            model_number=1,
+            mode_category=1,
+        )
+        initial = parse_message(
+            session._context_payload(
+                hydrogen,
+                None,
+                False,
+                None,
+                prompt="Task prompt",
+                task_mode=True,
+            )
+        )
+        conv = get_path(initial, [1, 8, 5, 1])
+        assert conv[50] == 40
+        assert conv[80] == 1
+        assert conv[84] == 1
+        assert 81 not in conv
+        # Latest live task creation sends the prompt only in the prompt frame.
+        assert parse_message(conv[1])[1] == b""
+
+        followup = parse_message(
+            session._context_payload(
+                hydrogen,
+                ["c_task", "r_parent", "rc_parent"],
+                False,
+                None,
+                prompt="Follow up",
+                task_mode=True,
+                turn_index=1,
+            )
+        )
+        conv2 = get_path(followup, [1, 8, 5, 1])
+        assert conv2[50] == 40
+        assert 84 not in conv2
+        assert conv2[81] == 1
+        assert get_string(conv2, [72, 1]) == "c_task"
+        assert parse_message(conv2[1])[1] == b""
+
+    def test_send_context_coalesces_prompt_frames_when_requested(self):
+        session = self._session()
+        session.sid = "SID"
+        session.gsessionid = "gsession"
+        session._closed = False
+        response = MagicMock()
+        response.status_code = 200
+        response.text = "8\n[0,0,7]\n"
+        session.client.post = AsyncMock(return_value=response)
+        prompt_payload = session.prompt_payload("hello")
+
+        asyncio.run(
+            session.send_context(
+                self._model(),
+                ["c_abc", "r_def", "rc_ghi"],
+                prompt="hello",
+                edit=True,
+                prompt_payload=prompt_payload,
+            )
+        )
+
+        assert session.client.post.await_args is not None
+        kwargs = session.client.post.await_args.kwargs
+        assert kwargs["data"]["count"] == "2"
+        assert kwargs["data"]["ofs"] == "0"
+        context = parse_message(base64.b64decode(kwargs["data"]["req0___data__"]))
+        assert get_path(context, [1, 8, 5, 1])[73] == 2
+        assert base64.b64decode(kwargs["data"]["req1___data__"]) == prompt_payload
+
+
+class TestUsageLimitErrors(unittest.TestCase):
+    def test_quota_error_frame_extracts_bard_error_info_and_reset_time(self):
+        frame = {
+            "error": {
+                "code": 8,
+                "message": "Resource exhausted",
+                "details": [
+                    {
+                        "code": 1056,
+                        "userVisibleErrorMessage": "You've reached your image limit.",
+                        "bardErrorInfoExtension": {"nextResetTime": "2026-12-17T06:35:48.691494Z"},
+                    }
+                ],
+            }
+        }
+        raised: UsageLimitExceededError | None = None
+        try:
+            _raise_if_error(frame)
+        except UsageLimitExceededError as exc:
+            raised = exc
+        assert raised is not None
+        assert raised.code == 1056
+        assert raised.reset_time is not None
+        assert raised.reset_time.year == 2026
+        assert "2026-12-17" in str(raised)
+
+    def test_quota_error_accepts_live_enum_code_name(self):
+        frame = {
+            "error": {
+                "code": 8,
+                "details": [
+                    {
+                        "code": "USER_OUT_OF_THINKING_PROMPT_QUOTA",
+                        "message": "Usage limit",
+                        "next_reset_time": {"seconds": 1797480000, "nanos": 0},
+                    }
+                ],
+            }
+        }
+        raised: UsageLimitExceededError | None = None
+        try:
+            _raise_if_error(frame)
+        except UsageLimitExceededError as exc:
+            raised = exc
+        assert raised is not None
+        assert raised.code == 1037
+        assert raised.reset_time is not None
+
+    def test_ip_block_is_not_classified_as_quota(self):
+        frame = {"error": {"code": 1060, "message": "IP temporarily blocked"}}
+        try:
+            _raise_if_error(frame)
+        except TemporarilyBlockedError:
+            pass
+        else:
+            raise AssertionError("expected TemporarilyBlockedError")
+
+    def test_reset_time_parsing_handles_iso_json_and_epoch(self):
+        assert _parse_reset_time("2026-12-17T06:35:48Z").year == 2026
+        assert _parse_reset_time({"seconds": 100, "nanos": 0}).timestamp() == 100
+        assert _parse_reset_time(100_000).timestamp() == 100_000
+        assert _parse_reset_time("not-a-date") == "not-a-date"
+
+
+class TestImageActionPayloads(unittest.TestCase):
+    def test_full_size_payload_matches_live_c8o8fe_shape(self):
+        client = GeminiClient()
+        raw = [
+            [
+                [None, None, None, [None, 1, "f.png", "https://img", None, "img-token"]],
+                [None, None, None, [None, 1, "f.png", "https://img", None, "img-token"]],
+            ],
+            ["http://googleusercontent.com/image_generation_content/0"],
+            None,
+            [
+                24,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                False,
+                None,
+                "imagen_default.complaintflow",
+                None,
+                123,
+                None,
+                [
+                    None,
+                    3,
+                    "thought_sig",
+                    None,
+                    None,
+                    "sig",
+                    None,
+                    ["", "https://download", ""],
+                    None,
+                    [1, 2],
+                    None,
+                    "application/protobuf",
+                ],
+                True,
+                [None, None, "Apply edit"],
+            ],
+            None,
+            None,
+            None,
+            None,
+            "im_abc",
+            "suffix123",
+        ]
+        block = client._image_action_block(
+            raw, "http://googleusercontent.com/image_generation_content/0"
+        )
+        assert block[0][3][5] == "img-token"
+        assert block[1] == ["http://googleusercontent.com/image_generation_content/0", 0]
+        assert block[3][1] == "Apply edit"
+        assert block[3][16] == 0
+        assert block[3][20] is None
+        assert block[8] == "im_abc"
+        assert block[9] == "suffix123"
+
+        payload: list[Any] = [block, ["r_1", "rc_1", "c_1", None, "suffix123"], 1, 0, 1]
+        assert payload[1][4] == raw[9]
+
+    def test_image_gq_hash_matches_live_fallback(self):
+        client = GeminiClient()
+        assert client._image_gq_hash("rc_2cf360f976de7eb1", 0, 0) == "e799bd6942d9a121"
+        assert client._image_gq_hash("rc_c7686fda2966e724", 0, 0) == "0c29024c2fc7020f"
+        raw = [
+            [
+                [None, None, None, [None, 1, "f.png", "https://img", None, "tok"]],
+                [None, None, None, [None, 1, "f.png", "https://img", None, "tok"]],
+            ],
+            ["http://googleusercontent.com/image_generation_content/0_1166"],
+            None,
+            [24, "desc"],
+        ]
+        block = client._image_action_block(
+            raw,
+            "http://googleusercontent.com/image_generation_content/0_1166",
+            response_id="rc_2cf360f976de7eb1",
+            image_index=0,
+        )
+        assert block[9] == "e799bd6942d9a121"
+
+    def test_process_session_task_progress_frame_extraction(self):
+        progress = {
+            2: {
+                7: {
+                    1: {
+                        4: {
+                            4: {
+                                7: {
+                                    13: {
+                                        3: {2: 1, 3: "Draft a short sentence"},
+                                        5: {2: "c_test"},
+                                        9: "Title",
+                                        10: "Description",
+                                        14: 1,
+                                        15: {1: "rc_test_s0", 2: "Final content"},
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        raw = encode_message(progress)
+        events = _extract_task_progress(parse_message(raw))
+        assert len(events) == 1
+        event = events[0]
+        assert event["steps"] == [{"kind": 1, "title": "Draft a short sentence"}]
+        assert event["conversation_id"] == "c_test"
+        assert event["title"] == "Title"
+        assert event["description"] == "Description"
+        assert event["completed"] is True
+        assert event["response_id"] == "rc_test_s0"
+        assert event["response_text"] == "Final content"
+
+        from gemini_webapi.types import TaskProgress
+
+        progress_obj = TaskProgress.from_stream_events(events)
+        assert progress_obj is not None
+        assert progress_obj.title == "Title"
+        assert progress_obj.steps == ["Draft a short sentence"]
+        assert progress_obj.completed is True
+
+
+class TestTaskTypes(unittest.TestCase):
+    def test_progress_parses_live_wrapper_events(self):
+        from gemini_webapi.types import TaskProgress
+
+        raw = [
+            [
+                None,
+                [],
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                [
+                    None,
+                    None,
+                    [["", 1, "Draft content about green tea"]],
+                    "",
+                    [4, "c_25f9"],
+                    None,
+                    None,
+                    None,
+                    "Green Tea Benefits",
+                    "Write a short paragraph about green tea benefits",
+                ],
+                None,
+                None,
+                None,
+                None,
+                1797481627560795,
+            ],
+            [
+                None,
+                [],
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                [
+                    None,
+                    None,
+                    None,
+                    "",
+                    [1, "c_25f9"],
+                    None,
+                    None,
+                    None,
+                    "",
+                    "",
+                    None,
+                    None,
+                    None,
+                    True,
+                    ["rc_c2b3_s0", "Write a paragraph about the benefits of green tea."],
+                ],
+                None,
+                None,
+                None,
+                None,
+                1797481630844709,
+            ],
+        ]
+        progress = TaskProgress.from_events(raw)
+        assert progress is not None
+        assert progress.title == "Green Tea Benefits"
+        assert progress.steps == ["Draft content about green tea"]
+        assert progress.description == "Write a paragraph about the benefits of green tea."
+        assert progress.completed is True
+        assert progress.events[-1].response_id == "rc_c2b3_s0"
+        assert progress.events[0].timestamp is not None
+
+    def test_goal_parses_live_mxv10b_response(self):
+        from gemini_webapi.types import TaskGoal
+
+        goal = TaskGoal.from_rpc(
+            [
+                "c_25f9",
+                "Green Tea Benefits",
+                3,
+                None,
+                "gemini_app",
+                None,
+                "Write a paragraph about the benefits of green tea.",
+                None,
+                None,
+                "2026-12-17T04:27:06.729795811Z",
+                None,
+                None,
+                None,
+                "c_25f9",
+                "",
+                "Write a paragraph about the benefits of green tea.",
+                None,
+                [1797481630, 651192963],
+                None,
+                False,
+                [1797481626, 702605901],
+            ]
+        )
+        assert goal is not None
+        assert goal.cid == "c_25f9"
+        assert goal.title == "Green Tea Benefits"
+        assert goal.status == 3
+        assert goal.source == "gemini_app"
+        assert goal.prompt == "Write a paragraph about the benefits of green tea."
+        assert goal.updated_at is not None
+        assert goal.created_at is not None
+        assert goal.created_at.year == 2026
+
+    def test_remy_schedule_parses_and_builds_update_payload(self):
+        from gemini_webapi.types import RemySchedule
+
+        raw = [
+            "4453984b-e3b7-4a51-bebb-8b86e06eeaa3",
+            "Test schedule capture",
+            True,
+            [[5]],
+            None,
+            None,
+            "Asia/Saigon",
+            "Test note",
+            "",
+            1,
+            None,
+            "",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            "Daily around 5:00 AM",
+            1,
+        ]
+        schedule = RemySchedule.from_rpc(raw)
+        assert schedule is not None
+        assert schedule.id == "4453984b-e3b7-4a51-bebb-8b86e06eeaa3"
+        assert schedule.status == 1
+        assert not schedule.paused
+        payload = schedule.update_payload(status=2, enabled=False)
+        assert payload[0] == schedule.id
+        assert payload[2] is None
+        assert payload[9] == 2
+        assert payload[24] == "Daily around 5:00 AM"
+        assert payload[-1] == 1
+        paused = RemySchedule.from_rpc([*raw[:9], 2, *raw[10:]])
+        assert paused is not None
+        assert paused.paused

@@ -7,6 +7,7 @@ from .candidate import Candidate
 from .citation import Citation
 from .image import Image
 from .research import DeepResearchDocument, DeepResearchPlan
+from .task import TaskProgress
 from .video import GeneratedMedia, GeneratedVideo
 
 
@@ -81,3 +82,8 @@ class ModelOutput(BaseModel):
     @property
     def deep_research_document(self) -> DeepResearchDocument | None:
         return self.candidates[self.chosen].deep_research_document
+
+    @property
+    def task_progress(self) -> TaskProgress | None:
+        """Task progress events when this answer came from Tasks mode."""
+        return self.candidates[self.chosen].task_progress

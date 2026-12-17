@@ -20,18 +20,21 @@ import time
 import uuid
 from collections.abc import AsyncGenerator, Iterable
 from dataclasses import dataclass
+from dataclasses import field as dataclass_field
+from datetime import UTC, datetime
 from typing import Any
 
 import msgspec
 from curl_cffi.requests import AsyncSession
 
-from gemini_webapi.constants import ErrorCode
+from gemini_webapi.constants import QUOTA_ERROR_CODES, ErrorCode
 from gemini_webapi.exceptions import (
     APIError,
     AuthError,
     ModelInvalidError,
     TemporarilyBlockedError,
     UsageLimitExceededError,
+    format_recovery_time,
 )
 from gemini_webapi.types.availablemodel import AvailableModel
 from gemini_webapi.types.media import MediaTool
@@ -102,6 +105,7 @@ class ProcessSessionEvent:
     done: bool = False
     conversation_token: str = ""
     candidate: list[Any] | None = None
+    task_progress: list[dict[str, Any]] = dataclass_field(default_factory=list)
     raw: bytes = b""
 
 
@@ -333,12 +337,17 @@ class ProcessSessionClient:
         media_selection: ResolvedMediaSelection | None = None,
         botguard_response: str | None = None,
         botguard_salt: str | None = None,
+        edit: bool = False,
+        task_mode: bool = False,
+        edit_parent_rid: str = "",
+        edit_parent_rcid: str = "",
     ) -> bytes:
         context_token = f"!{secrets.token_urlsafe(_CONTEXT_TOKEN_LENGTH)}"
         request_id = self.request_uuid or str(uuid.uuid4()).upper()
         cid = str(chat_metadata[0] or "") if chat_metadata else ""
 
         is_deep_research = bool(media_selection and media_selection.tool == MediaTool.DEEP_RESEARCH)
+        prompt_in_meta = bool((media_selection and media_selection.prompt_in_meta) or edit)
 
         flags: dict[int, Any] = {1: 1, 5: 1}
         if media_selection and media_selection.flag is not None:
@@ -352,7 +361,7 @@ class ProcessSessionClient:
             5: flags,
         }
         conversation_meta: dict[int, Any] = {1: b"", 2: 0, 7: 0}
-        if media_selection and media_selection.prompt_in_meta:
+        if prompt_in_meta:
             conversation_meta[1] = prompt
         if attachments:
             conversation_meta[4] = [_attachment_message(attachment) for attachment in attachments]
@@ -365,7 +374,7 @@ class ProcessSessionClient:
         ):
             option_message: dict[int, Any] = {
                 **media_selection.option_fields,
-                11: 2 if media_selection.tool == MediaTool.IMAGE else 3,
+                11: 3,
             }
             conversation_meta[10] = {7: option_message}
         mode_flags: dict[int, Any] = {1: 1, 5: 1}
@@ -379,13 +388,12 @@ class ProcessSessionClient:
             11: 1,
             12: 0,
             16: {7: b"\x9b\x04"},
-            18: {1: {1: turn_index}},
             19: 0,
             23: {8: mode_flags},
             28: 1,
-            31: bytes([4, 27, 28, 16, 19, 12]),
+            31: bytes([4, 52, 27, 28, 48, 16, 19, 12, 41]),
             42: {1: 1},
-            50: media_selection.mode if media_selection else 0,
+            50: media_selection.mode if media_selection else (40 if task_mode else 0),
             54: 0,
             60: request_id,
             62: b"",
@@ -397,6 +405,9 @@ class ProcessSessionClient:
         }
         if thinking_level is not None or model.thinking:
             conversation[81] = thinking_level_field(thinking_level)
+        elif task_mode and cid and not edit:
+            # Live task follow-up turns carry the default low thinking level.
+            conversation[81] = thinking_level_field(None)
         if temporary:
             conversation[46] = 1
         if is_deep_research:
@@ -411,14 +422,30 @@ class ProcessSessionClient:
             conversation[56] = (
                 {1: media_selection.feature_bytes} if media_selection.feature_ids else b""
             )
+        elif edit:
+            conversation[56] = b""
         if model.mode_category:
             conversation[80] = model.mode_category
         conversation[4] = botguard_response or context_token
         conversation[5] = botguard_salt or secrets.token_hex(16)
-        if cid:
-            conversation[72] = {1: cid}
-            if conversation_token:
-                conversation[72][8] = conversation_token
+        if edit:
+            # Live web edit-prompt context: the conversation id is carried in
+            # field 3 with empty metadata containers, turn index 18 is omitted,
+            # and field 73=2 marks the edit/branch request.
+            if cid:
+                conversation[3] = {
+                    1: cid,
+                    2: edit_parent_rid or {},
+                    3: edit_parent_rcid or {},
+                    10: conversation_token or {},
+                }
+            conversation[73] = 2
+        else:
+            conversation[18] = {1: {1: turn_index}}
+            if task_mode and not cid:
+                conversation[84] = 1
+            if cid:
+                conversation[72] = {1: cid, 8: conversation_token or {}}
 
         message = {
             1: {
@@ -487,8 +514,18 @@ class ProcessSessionClient:
         media_selection: ResolvedMediaSelection | None = None,
         botguard_response: str | None = None,
         botguard_salt: str | None = None,
+        edit: bool = False,
+        task_mode: bool = False,
+        edit_parent_rid: str = "",
+        edit_parent_rcid: str = "",
+        prompt_payload: bytes | None = None,
     ) -> None:
-        """Post the context frame first, matching the live web UI sequence."""
+        """Post the context frame first, matching the live web UI sequence.
+
+        When ``prompt_payload`` is supplied, the live frontend coalesces the
+        context and prompt frames into one ``count=2&ofs=0`` POST (used for
+        edit-prompt, task creation, and prompt-in-meta media turns).
+        """
         context = self._context_payload(
             model,
             chat_metadata,
@@ -501,8 +538,15 @@ class ProcessSessionClient:
             media_selection=media_selection,
             botguard_response=botguard_response,
             botguard_salt=botguard_salt,
+            edit=edit,
+            task_mode=task_mode,
+            edit_parent_rid=edit_parent_rid,
+            edit_parent_rcid=edit_parent_rcid,
         )
-        await self._post_frame(offset=0, aid=self._last_aid, payload=context)
+        if prompt_payload is not None:
+            await self._post_frames([context, prompt_payload], offset=0, aid=self._last_aid)
+        else:
+            await self._post_frame(offset=0, aid=self._last_aid, payload=context)
 
     def prompt_payload(
         self,
@@ -717,20 +761,143 @@ def _max_array_id(node: Any) -> int | None:
     return highest
 
 
-def _raise_generation_error(code: Any, message: str) -> None:
-    """Map known generation error codes/reasons to typed exceptions."""
+_ERROR_CODE_BY_NAME = {name: int(code) for name, code in ErrorCode.__members__.items()}
+_RESET_TIME_KEYS = (
+    "nextResetTime",
+    "next_reset_time",
+    "nextResetTimestamp",
+    "resetTime",
+    "reset_time",
+    "quotaResetTime",
+)
+
+
+def _parse_reset_time(value: Any) -> Any:
+    """Parse a server next-reset timestamp into an aware UTC datetime."""
+    if value is None:
+        return None
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        seconds = float(value)
+        if seconds > 1e12:  # milliseconds
+            seconds /= 1000.0
+        try:
+            return datetime.fromtimestamp(seconds, tz=UTC)
+        except (OverflowError, OSError, ValueError):
+            return value
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        iso = text[:-1] + "+00:00" if text.endswith("Z") else text
+        try:
+            parsed = datetime.fromisoformat(iso)
+            return parsed.astimezone(UTC) if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+        except ValueError:
+            try:
+                return _parse_reset_time(float(text))
+            except ValueError:
+                return text
+    if isinstance(value, dict):
+        if "seconds" in value:
+            seconds = float(value.get("seconds") or 0)
+            nanos = float(value.get("nanos") or 0)
+            return datetime.fromtimestamp(seconds + nanos / 1e9, tz=UTC)
+        for key in _RESET_TIME_KEYS:
+            if key in value:
+                parsed = _parse_reset_time(value[key])
+                if parsed is not None:
+                    return parsed
+    return None
+
+
+def _find_reset_time(node: Any) -> Any:
+    """Find a next-reset timestamp anywhere in an error detail payload."""
+    if isinstance(node, dict):
+        for key in _RESET_TIME_KEYS:
+            if key in node:
+                parsed = _parse_reset_time(node[key])
+                if parsed is not None:
+                    return parsed
+        # Live details wrap the timestamp under the DailyLimitReachedErrorInfo
+        # extension key(s): bardErrorInfoExtension / [assistant...extension].
+        for key, value in node.items():
+            if isinstance(value, (dict, list)) or (
+                isinstance(value, str)
+                and ("extension" in key.lower() or "DailyLimitReached" in key)
+            ):
+                parsed = _find_reset_time(value)
+                if parsed is not None:
+                    return parsed
+    elif isinstance(node, list):
+        for item in node:
+            parsed = _find_reset_time(item)
+            if parsed is not None:
+                return parsed
+    return None
+
+
+def _normalize_error_code(code: Any) -> int | str | None:
+    if isinstance(code, bool):
+        return None
     if isinstance(code, int):
-        if code == ErrorCode.USAGE_LIMIT_EXCEEDED:
-            raise UsageLimitExceededError(message)
-        if code in (ErrorCode.MODEL_INCONSISTENT, ErrorCode.MODEL_HEADER_INVALID):
+        return code
+    if isinstance(code, str):
+        text = code.strip()
+        if not text:
+            return None
+        if text in _ERROR_CODE_BY_NAME:
+            return _ERROR_CODE_BY_NAME[text]
+        if text.isdigit():
+            return int(text)
+        return text
+    return None
+
+
+def _is_quota_error(code: Any, message: str) -> bool:
+    if isinstance(code, int) and code in {int(c) for c in QUOTA_ERROR_CODES}:
+        return True
+    if isinstance(code, str):
+        upper = code.upper()
+        if "QUOTA" in upper or "LIMIT_REACHED" in upper or "USAGE_LIMIT" in upper:
+            return True
+    lowered = message.lower()
+    return any(
+        phrase in lowered
+        for phrase in (
+            "usage limit",
+            "quota exceeded",
+            "out of quota",
+            "limit reached",
+            "quota limit",
+        )
+    )
+
+
+def _raise_generation_error(
+    code: Any, message: str, *, reset_time: Any = None, code_name: str = ""
+) -> None:
+    """Map known generation error codes/reasons to typed exceptions."""
+    normalized_code = _normalize_error_code(code)
+    if _is_quota_error(normalized_code, message):
+        recovery = format_recovery_time(reset_time)
+        code_label = code_name or (
+            ErrorCode(normalized_code).name
+            if isinstance(normalized_code, int) and normalized_code in ErrorCode._value2member_map_
+            else str(normalized_code)
+        )
+        logger.error(
+            f"Usage limit exceeded ({code_label}): {message}"
+            + (f" | Recovery time: {recovery}" if recovery else " | Recovery time: unknown")
+        )
+        raise UsageLimitExceededError(message, code=normalized_code, reset_time=reset_time)
+    if isinstance(normalized_code, int):
+        if normalized_code in (ErrorCode.MODEL_INCONSISTENT, ErrorCode.MODEL_HEADER_INVALID):
             raise ModelInvalidError(message)
-        if code == ErrorCode.IP_TEMPORARILY_BLOCKED:
+        if normalized_code == ErrorCode.IP_TEMPORARILY_BLOCKED:
             raise TemporarilyBlockedError(message)
-        if code == ErrorCode.TEMPORARY_ERROR_1013:
+        if normalized_code == ErrorCode.TEMPORARY_ERROR_1013:
             raise APIError(message)
     lowered = message.lower()
-    if "usage limit" in lowered or "quota exceeded" in lowered:
-        raise UsageLimitExceededError(message)
     if "temporarily blocked" in lowered or "rate limit" in lowered:
         raise TemporarilyBlockedError(message)
     if "model is inconsistent" in lowered or ("model header" in lowered and "invalid" in lowered):
@@ -744,16 +911,48 @@ def _raise_if_error(frame: Any) -> None:
         code = error.get("code")
         message = str(error.get("message") or "")
         details = error.get("details")
+        if not isinstance(details, list):
+            details = error.get("errorDetails")
         reason = ""
+        code_name = ""
+        detail_message = ""
+        reset_time = _find_reset_time(error)
         if isinstance(details, list):
             for detail in details:
                 if isinstance(detail, dict):
-                    reason = str(detail.get("reason") or "")
-                    break
-        text = message or reason or "processSession request failed"
+                    reason = reason or str(detail.get("reason") or "")
+                    if detail.get("code") is not None:
+                        code = detail.get("code")
+                    code_name = str(detail.get("code") or code_name or "")
+                    visible = detail.get("userVisibleErrorMessage") or detail.get("message")
+                    if isinstance(visible, str) and visible.strip():
+                        detail_message = visible.strip()
+                    parsed_reset = _find_reset_time(detail)
+                    if parsed_reset is not None:
+                        reset_time = parsed_reset
+                elif isinstance(detail, list):
+                    # JSON error detail shape used by live batchexecute:
+                    # ["type.googleapis.com/...BardErrorInfo", [code, null, msg]]
+                    for nested in detail:
+                        if isinstance(nested, list) and nested:
+                            if isinstance(nested[0], (int, str)):
+                                code = nested[0]
+                                code_name = str(nested[0])
+                            if len(nested) > 2 and isinstance(nested[2], str):
+                                detail_message = nested[2]
+                    parsed_reset = _find_reset_time(detail)
+                    if parsed_reset is not None:
+                        reset_time = parsed_reset
+                elif isinstance(detail, str):
+                    reason = reason or detail
+        for key in ("userVisibleErrorMessage", "message"):
+            value = error.get(key)
+            if isinstance(value, str) and value.strip() and not detail_message:
+                detail_message = value.strip()
+        text = detail_message or message or reason or "processSession request failed"
         if code in (401, 403) or reason == "CREDENTIALS_MISSING":
             raise AuthError(f"processSession authentication failed: {text}")
-        _raise_generation_error(code, text)
+        _raise_generation_error(code, text, reset_time=reset_time, code_name=code_name)
         raise APIError(f"processSession failed ({code}): {text}")
 
     def walk(node: Any) -> None:
@@ -820,6 +1019,7 @@ def _decode_frame(frame: Any) -> ProcessSessionEvent | None:
             event.text,
             event.model_id,
             event.candidate,
+            event.task_progress,
             event.done,
             event.conversation_token,
         ]
@@ -890,7 +1090,79 @@ def _decode_payload_string(value: str, event: ProcessSessionEvent) -> None:
         if found := get_string(message, path):
             setattr(event, attr, found)
 
+    if progress := _extract_task_progress(message):
+        event.task_progress = progress
+
     event.raw = raw
+
+
+def _proto_messages(value: Any) -> list[dict[int, Any]]:
+    """Normalize a protobuf field value (bytes / dict / repeated list)."""
+    items = value if isinstance(value, list) else [value]
+    out: list[dict[int, Any]] = []
+    for item in items:
+        if isinstance(item, (bytes, bytearray, memoryview)):
+            try:
+                item = parse_message(bytes(item))
+            except ValueError:
+                continue
+        if isinstance(item, dict) and item:
+            out.append(item)
+    return out
+
+
+def _proto_text(value: Any) -> str:
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        try:
+            return bytes(value).decode("utf-8")
+        except UnicodeDecodeError:
+            return ""
+    if isinstance(value, list):
+        return _proto_text(value[0]) if value else ""
+    return ""
+
+
+def _extract_task_progress(message: dict[int, Any]) -> list[dict[str, Any]]:
+    """Extract live processSession streaming task progress (root field 7)."""
+    progress = get_path(message, [2, 7, 1, 4, 4, 7])
+    if not isinstance(progress, dict):
+        return []
+    events: list[dict[str, Any]] = []
+    for container in _proto_messages(progress.get(13)):
+        steps: list[dict[str, Any]] = []
+        for step in _proto_messages(container.get(3)):
+            kind = step.get(2)
+            title = _proto_text(step.get(3))
+            if title or isinstance(kind, int):
+                steps.append(
+                    {
+                        "kind": kind if isinstance(kind, int) else None,
+                        "title": title,
+                    }
+                )
+        cid_ref = _proto_messages(container.get(5))
+        cid = _proto_text(cid_ref[0].get(2)) if cid_ref else ""
+        result_ref = _proto_messages(container.get(15))
+        response_id = ""
+        response_text = ""
+        if result_ref:
+            response_id = _proto_text(result_ref[0].get(1))
+            response_text = _proto_text(result_ref[0].get(2))
+        events.append(
+            {
+                "steps": steps,
+                "summary": _proto_text(container.get(4)),
+                "conversation_id": cid,
+                "title": _proto_text(container.get(9)),
+                "description": _proto_text(container.get(10)),
+                "completed": bool(container.get(14)),
+                "response_id": response_id,
+                "response_text": response_text,
+            }
+        )
+    return events
 
 
 def _jspb_string(container: list[Any], path: list[int]) -> str:

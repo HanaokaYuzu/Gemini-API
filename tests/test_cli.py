@@ -350,5 +350,192 @@ class TestCLIDownload(unittest.IsolatedAsyncioTestCase):
         client.close.assert_awaited_once()
 
 
+class TestCLINewCommands(unittest.IsolatedAsyncioTestCase):
+    def _parse(self, *argv):
+        return build_parser().parse_args(["--cookies-json", "unused.json", "--no-persist", *argv])
+
+    async def test_ask_temporary_and_task_mode_flags_are_forwarded(self):
+        from gemini_webapi.cli import cmd_ask
+        from gemini_webapi.types import Candidate, ModelOutput
+
+        output = ModelOutput(
+            metadata=["c_abc"],
+            candidates=[Candidate(rcid="rc_1", text="done")],
+        )
+        client = MagicMock()
+        client.close = AsyncMock()
+        client.generate_content = AsyncMock(return_value=output)
+        args = self._parse("ask", "hello", "--no-stream", "--temporary", "--task-mode")
+        with (
+            patch(
+                "gemini_webapi.cli._init_client",
+                AsyncMock(return_value=(client, {})),
+            ),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            result = await cmd_ask(args)
+        assert result == 0
+        call = client.generate_content.await_args
+        assert call is not None
+        kwargs = call.kwargs
+        assert kwargs["temporary"] is True
+        assert kwargs["task_mode"] is True
+        client.close.assert_awaited_once()
+
+    async def test_edit_forwards_turn_index_to_chat_session(self):
+        from gemini_webapi.cli import cmd_edit
+        from gemini_webapi.types import Candidate, ModelOutput
+
+        output = ModelOutput(
+            metadata=["c_abc"],
+            candidates=[Candidate(rcid="rc_1", text="edited")],
+        )
+        client = MagicMock()
+        client.close = AsyncMock()
+        chat = MagicMock()
+        chat.edit_prompt = AsyncMock(return_value=output)
+        client.start_chat.return_value = chat
+        args = self._parse("edit", "c_abc", "new prompt", "--no-stream", "--turn-index", "1")
+        with (
+            patch(
+                "gemini_webapi.cli._init_client",
+                AsyncMock(return_value=(client, {})),
+            ),
+            contextlib.redirect_stdout(io.StringIO()) as out,
+        ):
+            result = await cmd_edit(args)
+        assert result == 0
+        client.start_chat.assert_called_once_with(cid="c_abc", model=None)
+        chat.edit_prompt.assert_awaited_once_with(
+            "new prompt", files=None, temporary=False, turn_index=1
+        )
+        assert "edited" in out.getvalue()
+        client.close.assert_awaited_once()
+
+    async def test_image_edit_uses_generated_image_from_history(self):
+        from types import SimpleNamespace
+
+        from gemini_webapi.cli import cmd_image_edit
+        from gemini_webapi.types import Candidate, GeneratedImage, ModelOutput
+
+        output = ModelOutput(metadata=["c_abc"], candidates=[Candidate(rcid="rc_1", text="")])
+        image = GeneratedImage(url="https://example.invalid/preview.png")
+        client = MagicMock()
+        client.close = AsyncMock()
+        client.read_chat = AsyncMock(
+            return_value=SimpleNamespace(
+                turns=[
+                    SimpleNamespace(
+                        role="model",
+                        model_output=SimpleNamespace(images=[image]),
+                    )
+                ]
+            )
+        )
+        args = self._parse("image-edit", "c_abc", "Add a tiny hat")
+        with (
+            patch(
+                "gemini_webapi.cli._init_client",
+                AsyncMock(return_value=(client, {})),
+            ),
+            patch.object(GeneratedImage, "edit", AsyncMock(return_value=output)) as edit_mock,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            result = await cmd_image_edit(args)
+        assert result == 0
+        client.read_chat.assert_awaited_once_with("c_abc", limit=10)
+        edit_mock.assert_awaited_once_with("Add a tiny hat")
+        client.close.assert_awaited_once()
+
+    async def test_quota_prints_pools_and_extra_features(self):
+        from gemini_webapi.cli import cmd_quota
+
+        client = MagicMock()
+        client.close = AsyncMock()
+        client.fetch_usage_info = AsyncMock(
+            return_value={
+                "subscription_tier": "Pro",
+                "pools": [
+                    {
+                        "window": "weekly",
+                        "usage_percentage": 12,
+                        "remaining_credits": 88,
+                        "window_refreshes_at": "2026-12-20T00:00:00Z",
+                    }
+                ],
+            }
+        )
+        client.extra_quota = {"is_blocked": False, "usage_percentage": 5}
+        args = self._parse("quota")
+        with (
+            patch(
+                "gemini_webapi.cli._init_client",
+                AsyncMock(return_value=(client, {})),
+            ),
+            contextlib.redirect_stdout(io.StringIO()) as out,
+        ):
+            result = await cmd_quota(args)
+        assert result == 0
+        text = out.getvalue()
+        assert "Tier: Pro" in text
+        assert "weekly" in text
+        assert "88 credits left" in text
+        assert "Extra features: ok" in text
+
+    async def test_tasks_schedule_create_and_list(self):
+        from gemini_webapi.cli import cmd_tasks_list, cmd_tasks_schedule_create
+        from gemini_webapi.types import RemySchedule
+
+        schedule = RemySchedule(
+            id="sched-1",
+            title="Daily",
+            prompt="Summarize my day",
+            status=1,
+            enabled=True,
+            human_schedule="Daily around 5:00 AM",
+            timezone="Asia/Saigon",
+        )
+        client = MagicMock()
+        client.close = AsyncMock()
+        client.create_remy_schedule = AsyncMock(return_value=schedule)
+        create_args = self._parse(
+            "tasks",
+            "schedule-create",
+            "Daily",
+            "Summarize my day",
+            "--description",
+            "Morning brief",
+            "--schedule-spec",
+            "[[5]]",
+            "--timezone",
+            "Asia/Saigon",
+        )
+        with (
+            patch(
+                "gemini_webapi.cli._init_client",
+                AsyncMock(return_value=(client, {})),
+            ),
+            contextlib.redirect_stdout(io.StringIO()) as out,
+        ):
+            assert await cmd_tasks_schedule_create(create_args) == 0
+        assert "sched-1" in out.getvalue()
+        call = client.create_remy_schedule.await_args
+        assert call is not None
+        assert call.kwargs["schedule_spec"] == [[5]]
+        assert call.kwargs["description"] == "Morning brief"
+
+        client.list_remy_goals = AsyncMock(return_value=[])
+        list_args = self._parse("tasks", "list")
+        with (
+            patch(
+                "gemini_webapi.cli._init_client",
+                AsyncMock(return_value=(client, {})),
+            ),
+            contextlib.redirect_stdout(io.StringIO()) as out,
+        ):
+            assert await cmd_tasks_list(list_args) == 0
+        assert "No task goals found." in out.getvalue()
+
+
 if __name__ == "__main__":
     unittest.main()

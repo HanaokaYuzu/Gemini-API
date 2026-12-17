@@ -31,11 +31,14 @@ A reverse-engineered asynchronous Python wrapper for the [Google Gemini](https:/
 ## Features
 
 - **Persistent Cookies** - Automatically refreshes cookies in background. Optimized for always-on services.
-- **Image Generation** - Natively supports generating and editing images with natural language.
+- **Image Generation** - Natively supports generating, editing, and saving full-size images with natural language.
 - **Video & Audio Generation** - Supports generating videos and audio/music content natively.
 - **Live Media Tools** - Single-select image, video, music, Canvas, and Google Search tools with live option controls and Canvas artifacts.
 - **Deep Research** - Full deep research workflow with plan creation, status polling, and result retrieval.
 - **Skills** - Supports managing Gemini's live managed Skills (the replacement for Gems) and mentioning them in chat turns.
+- **Temporary Chats** - Temporary chats and per-turn temporary mode are not saved in Gemini history.
+- **Prompt Editing** - Edit earlier user prompts and regenerate from the selected turn.
+- **Tasks & Schedules** - Tasks mode with live progress events, goals, search, and scheduled Tasks.
 - **Extension Support** - Supports generating content with [Gemini extensions](https://gemini.google.com/extensions), such as YouTube and Gmail.
 - **Classified Outputs** - Categorizes text, thoughts, images, videos, and audio in the response.
 - **Streaming Mode** - Supports stream generation, yielding partial outputs as they are generated.
@@ -56,6 +59,7 @@ A reverse-engineered asynchronous Python wrapper for the [Google Gemini](https:/
   - [Generate Content with Files](#generate-content-with-files)
   - [Conversations Across Multiple Turns](#conversations-across-multiple-turns)
   - [Continue Previous Conversations](#continue-previous-conversations)
+  - [Edit a Previous Prompt](#edit-a-previous-prompt)
   - [Read Conversation History](#read-conversation-history)
   - [Delete Previous Conversations from Gemini History](#delete-previous-conversations-from-gemini-history)
   - [Temporary Mode](#temporary-mode)
@@ -63,6 +67,7 @@ A reverse-engineered asynchronous Python wrapper for the [Google Gemini](https:/
   - [Select Language Model](#select-language-model)
   - [List Available Models](#list-available-models)
   - [Check Usage Limits](#check-usage-limits)
+  - [Usage Limit Errors and Recovery Windows](#usage-limit-errors-and-recovery-windows)
   - [Manage Managed Skills (replaces deprecated Gems)](#manage-managed-skills-replaces-deprecated-gems)
   - [Retrieve Model's Thought Process](#retrieve-models-thought-process)
   - [Retrieve Images in Response](#retrieve-images-in-response)
@@ -71,6 +76,7 @@ A reverse-engineered asynchronous Python wrapper for the [Google Gemini](https:/
   - [Generate Content with Gemini Extensions](#generate-content-with-gemini-extensions)
   - [Check and Switch to Other Reply Candidates](#check-and-switch-to-other-reply-candidates)
   - [Deep Research](#deep-research)
+  - [Tasks Mode](#tasks-mode)
   - [Logging Configuration](#logging-configuration)
 - [CLI Tool](#cli-tool)
   - [Cookie Setup](#cookie-setup)
@@ -327,6 +333,34 @@ asyncio.run(main())
 >
 > Same as `GeminiClient.generate_content`, `ChatSession.send_message` also accepts `image` as an optional argument.
 
+### Edit a Previous Prompt
+
+Use `ChatSession.edit_prompt` (or `edit_prompt_stream` for streaming output) to replace an earlier user prompt and regenerate from it, matching the live web UI's edit action. Editing an earlier prompt truncates the later turns, as the web app does.
+
+`turn_index` selects the user prompt chronologically among the fetched history (`0` = oldest). The client resolves the preceding model turn's `rid`/`rcid` and sends them as the live edit parent ids. Leave `turn_index` as `None` for the live first-turn edit shape (empty parent ids), or pass `rid`/`rcid` explicitly. Increase `history_limit` when editing older prompts in long conversations.
+
+```python
+async def main():
+    chat = client.start_chat(cid="c_abc123")
+
+    # Replace the second user prompt (0-based among fetched user prompts)
+    edited = await chat.edit_prompt(
+        "Reply with one word: gamma",
+        turn_index=1,
+    )
+    print(edited.text)
+
+    # Streaming variant
+    async for chunk in chat.edit_prompt_stream(
+        "Reply with one word: delta",
+        turn_index=1,
+    ):
+        print(chunk.text_delta, end="", flush=True)
+
+
+asyncio.run(main())
+```
+
 ### Continue Previous Conversations
 
 To manually retrieve previous conversations, you can pass a previous `ChatSession`'s metadata to `GeminiClient.start_chat` when creating a new `ChatSession`. Alternatively, you can persist previous metadata to a file or database if you need to access it after the current Python process has exited.
@@ -402,7 +436,7 @@ asyncio.run(main())
 
 ### Temporary Mode
 
-You can start a temporary chat by passing `temporary=True` to `GeminiClient.generate_content` or `ChatSession.send_message`. Temporary chats won't be saved in Gemini history.
+You can start a temporary chat by passing `temporary=True` to `GeminiClient.generate_content`, `generate_content_stream`, `ChatSession.send_message`, or `ChatSession.send_message_stream`. Temporary chats won't be saved in Gemini history; switching temporary mode within a `ChatSession` clears the previous context and creates a new chat session under the hood. The CLI exposes the same behavior with `--temporary` on `ask`, `reply`, and `edit`.
 
 ```python
 async def main():
@@ -499,6 +533,33 @@ async def main():
 
 The result is cached in `client.usage_info` (or `None` until fetched).
 
+### Usage Limit Errors and Recovery Windows
+
+When the server rejects a generation because a quota is exhausted, the client raises `UsageLimitExceededError` with the server error message and parsed details:
+
+- `error.code` - numeric BardErrorInfo code (for example `1030`, `1037`, `1056`) or live enum name.
+- `error.reset_time` / `error.recovery_time` - recovery timestamp (aware UTC `datetime`) when the server or `/usage` pools provide one.
+- The logged error includes the quota code and recovery time formatted in local time and UTC.
+
+If the error itself has no reset timestamp, the client enriches it with the nearest `window_refreshes_at` from the cached `/usage` pools when available.
+
+```python
+from gemini_webapi import UsageLimitExceededError
+
+
+async def main():
+    try:
+        output = await client.generate_content("Hello")
+    except UsageLimitExceededError as exc:
+        print(exc.code, exc.reset_time, exc.recovery_time)
+        raise
+
+
+asyncio.run(main())
+```
+
+`client.fetch_usage_info()` returns the normalized pools (`current_5h`, `daily_cap`, `weekly`) with `usage_percentage`, `remaining_credits`, and `window_refreshes_at`; `client.extra_quota` exposes the extra feature quota state and reset time. The CLI prints these with `gemini-webapi ... quota` and `inspect`.
+
 ### Manage Managed Skills (replaces deprecated Gems)
 
 Gemini has deprecated Gems on the live web UI in favour of managed Skills. Use the Skills API below for new code:
@@ -589,6 +650,29 @@ async def main():
     for i, image in enumerate(response.images):
         await image.save(path="temp/", filename=f"cat_{i}.png", verbose=True)
         print(image, "\n\n----------------------------------\n\n")
+
+
+asyncio.run(main())
+```
+
+`GeneratedImage.save(full_size=True)` is the default: it resolves the live full-size image through the same generated-image RPC the web UI uses and falls back to the larger URL suffix if needed. Pass `full_size=False` to save the preview URL instead.
+
+You can also edit a previously generated image in its live conversation with `GeneratedImage.edit` or `GeminiClient.edit_image`. Images returned by `read_chat` retain the metadata needed for editing and full-size saving:
+
+```python
+from gemini_webapi import GeneratedImage
+
+
+async def main():
+    response = await client.generate_content(
+        "Generate a picture of a cat wearing a scarf",
+        tool="image",
+    )
+    image = next(image for image in response.images if isinstance(image, GeneratedImage))
+    edited = await image.edit("Add a tiny red hat")
+    # Equivalent: edited = await client.edit_image("Add a tiny red hat", image)
+    for result in edited.images:
+        await result.save(path="temp/", filename="cat_edited.png", verbose=True)
 
 
 asyncio.run(main())
@@ -792,6 +876,75 @@ async def main():
 asyncio.run(main())
 ```
 
+### Tasks Mode
+
+Tasks mode is Gemini's live **Tasks** flow: Gemini plans a task, uses tools such as Google Search while working, streams progress updates, and returns the final answer with its plan/progress metadata.
+
+Enable it with `task_mode=True` on `GeminiClient.generate_content`, `generate_content_stream`, `ChatSession.send_message`, or `ChatSession.send_message_stream`. Once a `ChatSession` has used Tasks mode, later turns default to it unless you pass `task_mode=False` for that turn.
+
+```python
+async def main():
+    chat = client.start_chat()
+
+    output = await chat.send_message(
+        "Plan a one-day trip to Da Nang and summarize the weather.",
+        task_mode=True,
+    )
+    print(output.text)
+
+    progress = output.task_progress
+    if progress:
+        print(progress.title)
+        print(progress.description)
+        print(progress.steps)  # unique step titles in emission order
+        print(progress.completed)
+        for event in progress.events:
+            print(event.completed, event.description, event.response_id)
+
+    # Streaming exposes progress as frames arrive
+    async for chunk in chat.send_message_stream("Summarize the benefits of green tea."):
+        if chunk.task_progress:
+            print("task:", chunk.task_progress.title, chunk.task_progress.steps)
+
+
+asyncio.run(main())
+```
+
+`ModelOutput.task_progress` is a `TaskProgress` (or `None`). `TaskProgress.steps` lists unique step titles; `TaskProgress.events` contains `TaskProgressEvent` entries with `steps`, `summary`, `title`, `description`, `completed`, `response_id`, and `response_text`. Use `chat.refresh_task_progress()` or `await client.read_chat(cid)` to reload progress from a finished conversation.
+
+Task goals and schedules are available through the same client:
+
+```python
+async def main():
+    # Fetch a conversation's goal, list goals, or search them
+    goal = await client.get_goal("c_abc123")
+    if goal:
+        print(goal.cid, goal.title, goal.status, goal.prompt)
+
+    goals = await client.list_remy_goals()
+    matches = await client.search_remy_goals("green tea")
+
+    # Scheduled Tasks
+    schedules = await client.list_remy_schedules()
+    created = await client.create_remy_schedule(
+        "Daily science brief",
+        "Summarize today's top science news.",
+        description="Morning science digest",
+        schedule_spec=[[5]],
+        timezone="Asia/Saigon",
+    )
+    if created:
+        paused = await client.pause_remy_schedule(created)
+        resumed = await client.resume_remy_schedule(paused or created)
+        print(resumed)
+        await client.delete_remy_schedule(created.id)
+
+
+asyncio.run(main())
+```
+
+The full client surface includes `get_goal`, `list_goals`, `list_remy_goals`, `search_remy_goals`, `get_goal_details`, `mark_tasks_as_read`, `list_remy_schedules`, `get_remy_schedule`, `create_remy_schedule`, `update_remy_schedule`, `pause_remy_schedule`, `resume_remy_schedule`, and `delete_remy_schedule`; `ChatSession` also exposes `get_goal`, `mark_tasks_as_read`, and `refresh_task_progress`.
+
 ### Logging Configuration
 
 This package uses [loguru](https://loguru.readthedocs.io/en/stable/) for logging and exposes a function `set_log_level` to control the log level. You can set the log level to one of the following values: `DEBUG`, `INFO`, `WARNING`, `ERROR`, and `CRITICAL`. The default value is `INFO`.
@@ -808,7 +961,7 @@ set_log_level("DEBUG")
 
 ## CLI Tool
 
-The CLI is part of the `gemini_webapi` package and is installed as the `gemini-webapi` command. It can also be run with `python -m gemini_webapi.cli`. It supports single-turn questions, multi-turn chat, deep research, image download, and account diagnostics.
+The CLI is part of the `gemini_webapi` package and is installed as the `gemini-webapi` command. It can also be run with `python -m gemini_webapi.cli`. It supports single-turn questions, multi-turn chat, prompt editing, generated image editing, temporary chats, Tasks mode, goals/schedules, quota checks, deep research, image download, and account diagnostics.
 
 ### Cookie Setup
 
@@ -855,8 +1008,23 @@ gemini-webapi --cookies-json cookies.json ask --image photo.jpg "Describe this"
 # Non-streaming mode
 gemini-webapi --cookies-json cookies.json ask --no-stream "Hello"
 
+# Temporary chat (not saved in Gemini history)
+gemini-webapi --cookies-json cookies.json ask --temporary "Hello"
+
+# Tasks mode with progress output
+gemini-webapi --cookies-json cookies.json ask --task-mode "Plan a weekend trip to Hue"
+
 # Continue a conversation (chat ID from previous output)
 gemini-webapi --cookies-json cookies.json reply c_abc123 "Tell me more"
+gemini-webapi --cookies-json cookies.json reply --task-mode c_abc123 "Continue the task"
+gemini-webapi --cookies-json cookies.json reply --temporary c_abc123 "One-off follow-up"
+
+# Edit a user prompt and regenerate (0 = oldest fetched user prompt)
+gemini-webapi --cookies-json cookies.json edit c_abc123 "New prompt text" --turn-index 1
+gemini-webapi --cookies-json cookies.json edit c_abc123 "New prompt text" --no-stream
+
+# Edit the newest generated image in a chat
+gemini-webapi --cookies-json cookies.json image-edit c_abc123 "Add a tiny red hat"
 
 # List your chat history
 gemini-webapi --cookies-json cookies.json list
@@ -870,9 +1038,25 @@ gemini-webapi --cookies-json cookies.json models
 # Download a generated image
 gemini-webapi --cookies-json cookies.json download "https://..." -o output.png
 
+# Usage pools, remaining credits, and reset windows
+gemini-webapi --cookies-json cookies.json quota
+
+# Tasks goals and scheduled Tasks
+gemini-webapi --cookies-json cookies.json tasks list
+gemini-webapi --cookies-json cookies.json tasks search "green tea"
+gemini-webapi --cookies-json cookies.json tasks goal c_abc123
+gemini-webapi --cookies-json cookies.json tasks schedules
+gemini-webapi --cookies-json cookies.json tasks schedule-read SCHEDULE_ID
+gemini-webapi --cookies-json cookies.json tasks schedule-create "Daily brief" "Summarize today's news" --schedule-spec '[[5]]' --timezone Asia/Saigon
+gemini-webapi --cookies-json cookies.json tasks schedule-pause SCHEDULE_ID
+gemini-webapi --cookies-json cookies.json tasks schedule-resume SCHEDULE_ID
+gemini-webapi --cookies-json cookies.json tasks schedule-delete SCHEDULE_ID
+
 # Account diagnostics (status, abuse markers, extra feature quota, available models)
 gemini-webapi --cookies-json cookies.json inspect
 ```
+
+`ask`, `reply`, and `edit` stream by default; add `--no-stream` for a single final response. `quota` prints the `/usage` pools and extra feature quota, while `UsageLimitExceededError` from the library logs/format the recovery time in local time and UTC.
 
 ### Deep Research Workflow
 

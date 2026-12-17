@@ -27,3 +27,10 @@ from .chatinfo import ChatInfo
 from .chathistory import ChatTurn, ChatHistory
 from .research import DeepResearchDocument, DeepResearchPlan
 from .researchresult import DeepResearchResult
+from .task import (
+    RemySchedule,
+    TaskGoal,
+    TaskProgress,
+    TaskProgressEvent,
+    TaskProgressStep,
+)

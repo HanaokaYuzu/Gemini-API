@@ -32,7 +32,7 @@ MODEL_HEADER_525005358_BIN_KEY = "x-goog-ext-525005358-bin"
 # The capability list the current Dec-2026 web build advertises. It is
 # deliberately separate from account capability flags: this is what the
 # client says it supports, not what the account may use.
-CLIENT_CAPABILITIES = [4, 33, 22, 5, 6, 8, 16, 19, 20, 38]
+CLIENT_CAPABILITIES = [4, 33, 22, 5, 6, 8, 16, 19, 20, 38, 41, 52]
 
 # The Nov-2026 build placed the model slug at index 24 (field 25). Keep it
 # configurable because the location moved once already.

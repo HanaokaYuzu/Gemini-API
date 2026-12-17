@@ -7,6 +7,7 @@ from .artifact import CanvasArtifact
 from .citation import Citation
 from .image import GeneratedImage, Image, WebImage
 from .research import DeepResearchDocument, DeepResearchPlan
+from .task import TaskProgress
 from .video import GeneratedMedia, GeneratedVideo
 
 
@@ -51,6 +52,7 @@ class Candidate(BaseModel):
     citations: list[Citation] = []
     deep_research_plan: DeepResearchPlan | None = None
     deep_research_document: DeepResearchDocument | None = None
+    task_progress: TaskProgress | None = None
 
     def __str__(self) -> str:
         return shorten(self.text, width=100)

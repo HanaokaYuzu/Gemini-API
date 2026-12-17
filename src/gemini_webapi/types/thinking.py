@@ -23,8 +23,8 @@ class ThinkingLevel(StrEnum):
     HIGH = "high"
 
 
-# Request field 81 values, mapped from the labels the UI shows ("Thấp",
-# "Trung bình", "Cao" in the vi-VN UI used for the capture).
+# Request field 81 values, mapped from the three localized labels shown by
+# the UI for each thinking level during the capture.
 _THINKING_LEVEL_FIELDS = {
     ThinkingLevel.LOW: 1,
     ThinkingLevel.MEDIUM: 4,

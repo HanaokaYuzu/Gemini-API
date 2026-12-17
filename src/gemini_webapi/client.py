@@ -41,6 +41,7 @@ from .exceptions import (
     AuthError,
     GeminiError,
     TimeoutError,
+    UsageLimitExceededError,
 )
 from .types import (
     AvailableModel,
@@ -59,6 +60,8 @@ from .types import (
     MusicOptions,
     RPCData,
     Skill,
+    TaskGoal,
+    TaskProgress,
     VideoOptions,
     WebImage,
 )
@@ -1213,6 +1216,16 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                 return model
         return next(iter(self._model_registry.values()), None)
 
+    def _task_model(self) -> AvailableModel | None:
+        """Return the model the live web UI uses for Tasks (Hydrogen / fast)."""
+        for model in self._model_registry.values():
+            if not model.is_available:
+                continue
+            names = f"{model.model_name} {model.display_name}".lower()
+            if model.mode_category == 1 or "hydrogen" in names:
+                return model
+        return self._default_model()
+
     def _match_model_slug(self, model: AvailableModel) -> str:
         """Match a discovered model to one of the web frontend's ``gemini-*`` slugs."""
         words = {
@@ -1347,6 +1360,10 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
         req_file_data: list[Any] | None = None,
         skill_ids: list[str] | None = None,
         media_selection: ResolvedMediaSelection | None = None,
+        edit_prompt: bool = False,
+        task_mode: bool = False,
+        edit_parent_rid: str = "",
+        edit_parent_rcid: str = "",
     ) -> AsyncGenerator[ModelOutput, None]:
         """Generate one turn through the WebChannel ``processSession`` transport."""
         selected = model or self._default_model()
@@ -1369,6 +1386,9 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
         turn_index = chat._turn_index if isinstance(chat, ChatSession) else 0
         conversation_token = chat._process_token if isinstance(chat, ChatSession) else ""
         attachments = self._process_attachments(req_file_data)
+        prompt_in_meta = bool((media_selection and media_selection.prompt_in_meta) or edit_prompt)
+        if edit_prompt and not cid:
+            raise ValueError("edit_prompt requires a ChatSession with an existing chat id.")
 
         process_session = self._ensure_process_session()
         async with self._ps_lock:
@@ -1391,6 +1411,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                     parent_response_id=chat.rcid if chat else "",
                     cookie_header=cookie_header,
                 )
+                prompt_payload = process_session.prompt_payload(prompt, attachments, skill_ids)
                 await process_session.send_context(
                     selected,
                     chat.metadata if chat else None,
@@ -1403,13 +1424,20 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                     media_selection=media_selection,
                     botguard_response=bg_response,
                     botguard_salt=bg_salt,
+                    edit=edit_prompt,
+                    task_mode=task_mode,
+                    edit_parent_rid=edit_parent_rid,
+                    edit_parent_rcid=edit_parent_rcid,
+                    prompt_payload=prompt_payload if prompt_in_meta else None,
                 )
-                prompt_payload = process_session.prompt_payload(prompt, attachments, skill_ids)
+                stream_task_events: list[dict[str, Any]] = []
                 async for event in process_session.stream(
                     idle_timeout=min(self.timeout, self.watchdog_timeout),
                     first_frame_timeout=min(self.timeout, self.watchdog_timeout),
-                    prompt_payload=prompt_payload,
+                    prompt_payload=None if prompt_in_meta else prompt_payload,
                 ):
+                    if event.task_progress:
+                        stream_task_events.extend(event.task_progress)
                     if event.done:
                         saw_done = True
                     if event.cid:
@@ -1445,6 +1473,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                             generated_media,
                             citations,
                             canvas_artifacts,
+                            task_progress,
                         ) = self._parse_candidate(candidate_data, cid, rid, rcid)
                         if not text:
                             text = event.text
@@ -1465,6 +1494,19 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                         generated_media = []
                         citations = []
                         canvas_artifacts = []
+                        task_progress = None
+
+                    stream_progress = TaskProgress.from_stream_events(stream_task_events)
+                    if task_progress is None:
+                        task_progress = stream_progress
+                    elif (
+                        stream_progress is not None
+                        and stream_progress.events
+                        and not task_progress.events
+                    ):
+                        # Keep the richer candidate payload when present, but
+                        # fill missing streaming events for intermediate deltas.
+                        task_progress = stream_progress
 
                     if isinstance(chat, ChatSession) and rcid:
                         chat.metadata = [cid, rid, rcid]
@@ -1479,6 +1521,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                         or canvas_artifacts
                         or deep_research_plan
                         or deep_research_document
+                        or task_progress
                     )
                     if not has_content:
                         continue
@@ -1521,6 +1564,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                                 citations=citations,
                                 deep_research_plan=deep_research_plan,
                                 deep_research_document=deep_research_document,
+                                task_progress=task_progress,
                             )
                         ],
                     )
@@ -1570,7 +1614,8 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                         retryable=False,
                     )
                 if isinstance(chat, ChatSession):
-                    chat._turn_index = turn_index + 1
+                    if not edit_prompt:
+                        chat._turn_index = turn_index + 1
                     chat._temporary = temporary
             finally:
                 await process_session.close()
@@ -1663,6 +1708,10 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
         image_options: ImageOptions | dict[str, Any] | None = None,
         video_options: VideoOptions | dict[str, Any] | None = None,
         music_options: MusicOptions | dict[str, Any] | None = None,
+        edit_prompt: bool = False,
+        task_mode: bool = False,
+        edit_parent_rid: str = "",
+        edit_parent_rcid: str = "",
         **kwargs,
     ) -> ModelOutput:
         """Generates contents with prompt.
@@ -1696,6 +1745,14 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
             Single-select aspect ratio/format options for `tool="video"`.
         music_options: `MusicOptions | dict`, optional
             Single-select duration/vocals/genre options for `tool="music"`.
+        edit_prompt: `bool`, optional
+            Send the live edit-prompt request shape instead of a normal turn.
+        task_mode: `bool`, optional
+            Run in Tasks mode and attach live progress to the output.
+        edit_parent_rid: `str`, optional
+            Parent model turn reply id for edit-prompt requests.
+        edit_parent_rcid: `str`, optional
+            Parent model turn reply candidate id for edit-prompt requests.
         kwargs: `dict`, optional
             Additional arguments which will be passed to the post request.
             Refer to `curl_cffi.requests.AsyncSession.request` for more information.
@@ -1769,9 +1826,30 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                 thinking_level=thinking_level,
                 skill_ids=skill_ids,
                 media_selection=media_selection,
+                edit_prompt=edit_prompt,
+                task_mode=task_mode,
+                edit_parent_rid=edit_parent_rid,
+                edit_parent_rcid=edit_parent_rcid,
                 **kwargs,
             ):
-                output = chunk
+                has_payload = bool(
+                    chunk.text
+                    or chunk.images
+                    or chunk.videos
+                    or chunk.media
+                    or chunk.canvas_artifacts
+                    or chunk.deep_research_plan
+                    or chunk.deep_research_document
+                    or chunk.citations
+                )
+                if output is None or has_payload:
+                    output = chunk
+                elif chunk.task_progress:
+                    # Trailing progress-only frame: keep the answer text but
+                    # attach the latest live task progress.
+                    for candidate in output.candidates:
+                        candidate.task_progress = chunk.task_progress
+                    output.metadata = chunk.metadata or output.metadata
 
             if output is None:
                 raise GeminiError("Failed to generate contents. No output data found in response.")
@@ -1779,6 +1857,26 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
             if isinstance(chat, ChatSession):
                 output.metadata = chat.metadata
                 chat.last_output = output
+                if task_mode:
+                    chat._task_mode = True
+                    if chat.cid and output.task_progress is None:
+                        try:
+                            history = await self.read_chat(chat.cid, limit=5)
+                            if history:
+                                for turn in history.turns:
+                                    if (
+                                        turn.role == "model"
+                                        and turn.model_output
+                                        and turn.model_output.task_progress
+                                    ):
+                                        for candidate in output.candidates:
+                                            candidate.task_progress = (
+                                                turn.model_output.task_progress
+                                            )
+                                        chat.last_output = output
+                                        break
+                        except Exception as exc:
+                            logger.debug(f"Task progress refresh failed for {chat.cid!r}: {exc}")
 
             return output
 
@@ -1801,6 +1899,10 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
         image_options: ImageOptions | dict[str, Any] | None = None,
         video_options: VideoOptions | dict[str, Any] | None = None,
         music_options: MusicOptions | dict[str, Any] | None = None,
+        edit_prompt: bool = False,
+        task_mode: bool = False,
+        edit_parent_rid: str = "",
+        edit_parent_rcid: str = "",
         **kwargs,
     ) -> AsyncGenerator[ModelOutput, None]:
         """Generates contents with prompt in streaming mode.
@@ -1838,6 +1940,14 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
             Single-select aspect ratio/format options for `tool="video"`.
         music_options: `MusicOptions | dict`, optional
             Single-select duration/vocals/genre options for `tool="music"`.
+        edit_prompt: `bool`, optional
+            Send the live edit-prompt request shape instead of a normal turn.
+        task_mode: `bool`, optional
+            Run in Tasks mode and attach live progress to each chunk.
+        edit_parent_rid: `str`, optional
+            Parent model turn reply id for edit-prompt requests.
+        edit_parent_rcid: `str`, optional
+            Parent model turn reply candidate id for edit-prompt requests.
         kwargs: `dict`, optional
             Additional arguments passed to `curl_cffi.requests.AsyncSession.stream`.
 
@@ -1906,6 +2016,10 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                 thinking_level=thinking_level,
                 skill_ids=skill_ids,
                 media_selection=media_selection,
+                edit_prompt=edit_prompt,
+                task_mode=task_mode,
+                edit_parent_rid=edit_parent_rid,
+                edit_parent_rcid=edit_parent_rcid,
                 **kwargs,
             ):
                 yield output
@@ -1913,6 +2027,8 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
             if output and isinstance(chat, ChatSession):
                 output.metadata = chat.metadata
                 chat.last_output = output
+                if task_mode:
+                    chat._task_mode = True
 
         finally:
             if files:
@@ -1932,6 +2048,10 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
         thinking_level: ThinkingLevel | str | None = None,
         skill_ids: list[str] | None = None,
         media_selection: ResolvedMediaSelection | None = None,
+        edit_prompt: bool = False,
+        task_mode: bool = False,
+        edit_parent_rid: str = "",
+        edit_parent_rcid: str = "",
         **kwargs,
     ) -> AsyncGenerator[ModelOutput, None]:
         """Send one content-generation turn over the processSession transport."""
@@ -1972,7 +2092,9 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                 "last_thoughts": {},
             }
 
-        target_model = selected or self._default_model()
+        target_model = (
+            selected or (self._task_model() if task_mode else None) or self._default_model()
+        )
         if target_model is None:
             raise APIError("No model is available for processSession. Call client.init() first.")
 
@@ -1988,9 +2110,25 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                 req_file_data=req_file_data,
                 skill_ids=skill_ids,
                 media_selection=media_selection,
+                edit_prompt=edit_prompt,
+                task_mode=task_mode,
+                edit_parent_rid=edit_parent_rid,
+                edit_parent_rcid=edit_parent_rcid,
             ):
                 yielded = True
                 yield process_output
+        except UsageLimitExceededError as exc:
+            if not yielded and chat and chat_backup:
+                chat.metadata = chat_backup["metadata"]
+                chat.cid = chat_backup["cid"]
+                chat.rid = chat_backup["rid"]
+                chat.rcid = chat_backup["rcid"]
+                chat._turn_index = chat_backup["_turn_index"]
+                chat._process_token = chat_backup["_process_token"]
+            enriched = await self._enrich_usage_limit_error(exc)
+            if enriched is not exc:
+                raise enriched from exc
+            raise
         except (APIError, AuthError, GeminiError):
             if not yielded and chat and chat_backup:
                 chat.metadata = chat_backup["metadata"]
@@ -2000,6 +2138,44 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                 chat._turn_index = chat_backup["_turn_index"]
                 chat._process_token = chat_backup["_process_token"]
             raise
+
+    async def _enrich_usage_limit_error(
+        self, exc: UsageLimitExceededError
+    ) -> UsageLimitExceededError:
+        """Fill missing recovery time from the live /usage pools when possible."""
+        try:
+            usage = self._usage_info or await self.fetch_usage_info()
+        except Exception:
+            return exc
+        pools = usage.get("pools") or []
+        resets: list[tuple[datetime, str]] = []
+        details: list[str] = []
+        for pool in pools:
+            raw = pool.get("window_refreshes_at")
+            label = str(pool.get("window") or pool.get("pool_type") or "unknown")
+            if raw:
+                try:
+                    parsed = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+                except ValueError:
+                    parsed = None
+                if parsed is not None:
+                    resets.append((parsed, label))
+            details.append(f"{label}={raw or 'unknown'}")
+        if details:
+            logger.error(
+                "Usage limit exceeded recovery windows: "
+                + ", ".join(details)
+                + (f" | code={exc.code}" if exc.code is not None else "")
+            )
+        if exc.reset_time is None and resets:
+            resets.sort(key=lambda item: item[0])
+            nearest = resets[0][0]
+            return UsageLimitExceededError(
+                exc.message,
+                code=exc.code,
+                reset_time=nearest,
+            )
+        return exc
 
     def _parse_candidate(
         self, candidate_data: list[Any], cid: str, rid: str, rcid: str
@@ -2012,6 +2188,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
         list[GeneratedMedia],
         list[Citation],
         list[Any],
+        Any,
     ]:
         """Parses individual candidate data from the Gemini response.
 
@@ -2094,6 +2271,8 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                         rid=rid,
                         rcid=rcid,
                         image_id=image_id,
+                        raw_generation_data=gen_img_data,
+                        raw_generation_index=img_idx,
                     )
                 )
         for gif_idx, url in enumerate(gif_urls):
@@ -2174,6 +2353,11 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
             for source in extract_citations(get_rich_content_field(candidate_data, Field.CITATIONS))
         ]
         canvas_artifacts = extract_canvas_artifacts(candidate_data)
+        task_progress = None
+        try:
+            task_progress = TaskProgress.from_candidate(candidate_data)
+        except Exception:
+            task_progress = None
 
         return (
             text,
@@ -2184,27 +2368,110 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
             generated_media,
             citations,
             canvas_artifacts,
+            task_progress,
         )
 
+    @staticmethod
+    def _image_gq_hash(response_id: str, ch: int, index: int) -> str:
+        """Reproduce the live frontend ``Gq`` fallback hash (16 hex chars)."""
+        text = f"{response_id}_{ch}_{index}"
+        h1 = 3735928559
+        h2 = 1103547991
+
+        def imul(a: int, b: int) -> int:
+            return ((a & 0xFFFFFFFF) * (b & 0xFFFFFFFF)) & 0xFFFFFFFF
+
+        for char in text:
+            value = ord(char)
+            h1 = imul(h1 ^ value, 2654435761)
+            h2 = imul(h2 ^ value, 1597334677)
+        h1 = (imul(h1 ^ (h1 >> 16), 2246822507) ^ imul(h2 ^ (h2 >> 13), 3266489909)) & 0xFFFFFFFF
+        h2 = (imul(h2 ^ (h2 >> 16), 2246822507) ^ imul(h1 ^ (h1 >> 13), 3266489909)) & 0xFFFFFFFF
+        return f"{h1:08x}{h2:08x}"
+
+    def _image_action_block(
+        self,
+        image_data: Any,
+        image_id: str,
+        *,
+        response_id: str = "",
+        image_index: int = 0,
+    ) -> list[Any]:
+        """Build the live per-image payload block shared by c8o8Fe and D3d6bb."""
+        if not (isinstance(image_data, list) and image_data):
+            return [
+                [None, None, None, [None, None, None, None, None, ""]],
+                [image_id, 0],
+                None,
+                [19, ""],
+                None,
+                None,
+                None,
+                None,
+                None,
+                "",
+            ]
+        token = (
+            get_nested_value(image_data, [0, 0, 3, 5], "")
+            or get_nested_value(image_data, [0, 3, 5], "")
+            or ""
+        )
+        suffix = get_nested_value(image_data, [9], "") or ""
+        if not isinstance(suffix, str):
+            suffix = ""
+        if not suffix and response_id:
+            meta2 = get_nested_value(image_data, [2])
+            w_ch = 0
+            if isinstance(meta2, list) and len(meta2) > 1 and isinstance(meta2[1], int):
+                w_ch = meta2[1]
+            elif isinstance(meta2, dict) and isinstance(meta2.get(2), int):
+                w_ch = meta2[2]
+            suffix = self._image_gq_hash(response_id, w_ch, image_index)
+        action = image_data[3] if isinstance(image_data[3], list) else []
+        meta: list[Any] = list(action[:23])
+        while len(meta) < 23:
+            meta.append(None)
+        if not (isinstance(meta[1], str) and meta[1]):
+            meta[1] = get_nested_value(image_data, [3, 24, 2], "") or ""
+        if meta[16] is False:
+            meta[16] = 0
+        meta[20] = None
+        if meta[22] is None:
+            meta[22] = get_nested_value(image_data, [3, 22])
+        return [
+            [None, None, None, [None, None, None, None, None, token]],
+            [image_id, 0],
+            None,
+            meta,
+            None,
+            None,
+            None,
+            None,
+            get_nested_value(image_data, [8], "") or "",
+            suffix,
+        ]
+
     async def _get_full_size_image(
-        self, cid: str, rid: str, rcid: str, image_id: str
+        self,
+        cid: str,
+        rid: str,
+        rcid: str,
+        image_id: str,
+        image_data: Any = None,
+        image_index: int = 0,
     ) -> str | None:
-        """Get the full size URL of an image."""
+        """Get the full size URL of an image using the live c8o8Fe payload."""
         try:
+            block = self._image_action_block(
+                image_data,
+                image_id,
+                response_id=rcid,
+                image_index=image_index,
+            )
+            suffix = block[9] if isinstance(block[9], str) else ""
             payload = [
-                [
-                    [None, None, None, [None, None, None, None, None, ""]],
-                    [image_id, 0],
-                    None,
-                    [19, ""],
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    "",
-                ],
-                [rid, rcid, cid, None, ""],
+                block,
+                [rid, rcid, cid, None, suffix],
                 1,
                 0,
                 1,
@@ -2226,6 +2493,88 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
         except Exception:
             logger.debug("_get_full_size_image Could not retrieve full size URL via RPC.")
             return None
+
+    async def edit_image(self, prompt: str, image: GeneratedImage, **kwargs) -> ModelOutput:
+        """Edit a previously generated image in its live conversation (D3d6bb)."""
+        if not prompt:
+            raise ValueError("Prompt cannot be empty.")
+        if not image.cid or not image.rid:
+            raise ValueError("edit_image requires a GeneratedImage with cid and rid.")
+        block = self._image_action_block(
+            image.raw_generation_data,
+            image.image_id,
+            response_id=image.rcid,
+            image_index=image.raw_generation_index,
+        )
+        im_token = (
+            get_nested_value(image.raw_generation_data, [8], "") or ""
+            if isinstance(image.raw_generation_data, list) and image.raw_generation_data
+            else ""
+        )
+        payload = [
+            [None, None, None, None, None, 0, None, [prompt]],
+            None,
+            [image.cid, image.rid],
+            block,
+            None,
+            im_token,
+        ]
+        response = await self._batch_execute(
+            [
+                RPCData(
+                    rpcid=GRPC.EDIT_GENERATED_IMAGE,
+                    payload=msgspec.json.encode(payload).decode("utf-8"),
+                )
+            ],
+            source_path=f"/app/{image.cid.removeprefix('c_')}",
+            **kwargs,
+        )
+        data: Any = None
+        try:
+            data = next(self._parse_rpc_results(response.text, GRPC.EDIT_GENERATED_IMAGE))
+        except Exception:
+            data = None
+        new_cid = get_nested_value(data, [8], image.cid) if data is not None else image.cid
+        new_rid = get_nested_value(data, [3], image.rid) if data is not None else image.rid
+        new_rcid = get_nested_value(data, [7], "") if data is not None else ""
+        try:
+            history = await self.read_chat(new_cid, limit=5)
+            if history and history.turns:
+                for turn in history.turns:
+                    if turn.role == "model" and turn.model_output and turn.model_output.images:
+                        return turn.model_output
+        except Exception as exc:
+            logger.debug(f"edit_image read_chat refresh failed: {exc}")
+        url = None
+        if data is not None:
+            url = get_nested_value(data, [0, 0, 0, 3, 3]) or get_nested_value(
+                data, [0, 0, 0, 0, 3, 3]
+            )
+        if not url:
+            raise APIError("Image edit completed but no edited image was returned.")
+        edited = GeneratedImage(
+            url=url,
+            title="[Generated Image]",
+            alt="",
+            proxy=self.proxy,
+            client=self.client,
+            client_ref=self,
+            cid=new_cid,
+            rid=new_rid,
+            rcid=new_rcid,
+            image_id=image.image_id,
+        )
+        return ModelOutput(
+            metadata=[new_cid, new_rid],
+            candidates=[
+                Candidate(
+                    rcid=new_rcid,
+                    text="",
+                    text_delta="",
+                    generated_images=[edited],
+                )
+            ],
+        )
 
     @running(retry=2)
     async def _batch_execute(
@@ -2278,7 +2627,9 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
             # batchexecute uses the JSON/JSPB representation; the binary variants
             # belong to the processSession WebChannel.
             batch_exec_headers = {
-                key: value for key, value in model_headers.items() if key.endswith("-jspb")
+                key: value
+                for key, value in model_headers.items()
+                if key in ("x-goog-ext-525001261-jspb", "x-goog-ext-73010989-jspb")
             }
 
             request_headers = {
@@ -2370,6 +2721,7 @@ class ChatSession:
     __slots__ = [
         "__metadata",
         "_process_token",
+        "_task_mode",
         "_temporary",
         "_turn_index",
         "geminiclient",
@@ -2396,6 +2748,7 @@ class ChatSession:
         self._turn_index: int = 0
         self._process_token: str = ""
         self._temporary: bool | None = None
+        self._task_mode: bool = False
 
         if metadata:
             self.metadata = metadata
@@ -2436,6 +2789,7 @@ class ChatSession:
         image_options: ImageOptions | dict[str, Any] | None = None,
         video_options: VideoOptions | dict[str, Any] | None = None,
         music_options: MusicOptions | dict[str, Any] | None = None,
+        task_mode: bool | None = None,
         **kwargs,
     ) -> ModelOutput:
         """Generates contents with prompt.
@@ -2463,6 +2817,9 @@ class ChatSession:
             Single-select aspect ratio/format options for `tool="video"`.
         music_options: `MusicOptions | dict`, optional
             Single-select duration/vocals/genre options for `tool="music"`.
+        task_mode: `bool | None`, optional
+            Run in Tasks mode; defaults to the session's current task
+            mode after it has been enabled once.
         kwargs: `dict`, optional
             Additional arguments which will be passed to the post request.
             Refer to `curl_cffi.requests.AsyncSession.request` for more information.
@@ -2497,8 +2854,137 @@ class ChatSession:
             image_options=image_options,
             video_options=video_options,
             music_options=music_options,
+            task_mode=self._task_mode if task_mode is None else task_mode,
             **kwargs,
         )
+
+    async def edit_prompt(
+        self,
+        prompt: str,
+        files: list[str | Path | bytes | io.BytesIO] | None = None,
+        temporary: bool = False,
+        thinking_level: ThinkingLevel | str | None = None,
+        skills: Skill | str | Sequence[Skill | str] | None = None,
+        tool: MediaTool | str | Sequence[MediaTool | str] | None = None,
+        image_options: ImageOptions | dict[str, Any] | None = None,
+        video_options: VideoOptions | dict[str, Any] | None = None,
+        music_options: MusicOptions | dict[str, Any] | None = None,
+        turn_index: int | None = None,
+        rid: str | None = None,
+        rcid: str | None = None,
+        history_limit: int = 20,
+        **kwargs,
+    ) -> ModelOutput:
+        """Edit a user prompt and regenerate from it as the live web UI does.
+
+        ``turn_index`` selects a user prompt in chronological order (0 = oldest
+        fetched prompt) and resolves the preceding model turn's ``rid``/``rcid``
+        that the live edit context carries in ``conversation[3]``. Leave it
+        ``None`` to send empty parent ids (the live first-turn edit shape), or
+        pass ``rid``/``rcid`` explicitly.
+        """
+        if not self.cid:
+            raise ValueError("edit_prompt requires a chat with an existing chat id.")
+        edit_parent_rid, edit_parent_rcid = await self._resolve_edit_parent(
+            turn_index, rid, rcid, history_limit
+        )
+        return await self.geminiclient.generate_content(
+            prompt=prompt,
+            files=files,
+            model=self.model,
+            skills=self.geminiclient._combined_skill_ids(self.skills, skills),
+            chat=self,
+            temporary=temporary,
+            thinking_level=thinking_level,
+            tool=tool,
+            image_options=image_options,
+            video_options=video_options,
+            music_options=music_options,
+            edit_prompt=True,
+            task_mode=self._task_mode,
+            edit_parent_rid=edit_parent_rid,
+            edit_parent_rcid=edit_parent_rcid,
+            **kwargs,
+        )
+
+    async def _resolve_edit_parent(
+        self,
+        turn_index: int | None,
+        rid: str | None,
+        rcid: str | None,
+        history_limit: int = 20,
+    ) -> tuple[str, str]:
+        edit_parent_rid = rid or ""
+        edit_parent_rcid = rcid or ""
+        if turn_index is not None and not (rid or rcid):
+            if turn_index < 0:
+                raise ValueError("turn_index must be >= 0")
+            history = await self.read_history(limit=max(history_limit, turn_index + 3))
+            if not history or not history.turns:
+                raise ValueError(f"No history found for chat {self.cid!r}.")
+            chronological = list(reversed(history.turns))
+            user_positions = [
+                index for index, turn in enumerate(chronological) if turn.role == "user"
+            ]
+            if turn_index >= len(user_positions):
+                raise IndexError(
+                    f"turn_index {turn_index} is out of range; found "
+                    f"{len(user_positions)} user prompt(s)."
+                )
+            position = user_positions[turn_index]
+            for index in range(position - 1, -1, -1):
+                turn = chronological[index]
+                if turn.role == "model" and turn.model_output:
+                    metadata = turn.model_output.metadata
+                    edit_parent_rid = (
+                        metadata[1] if len(metadata) > 1 and isinstance(metadata[1], str) else ""
+                    )
+                    edit_parent_rcid = turn.model_output.rcid or ""
+                    break
+        return edit_parent_rid, edit_parent_rcid
+
+    async def edit_prompt_stream(
+        self,
+        prompt: str,
+        files: list[str | Path | bytes | io.BytesIO] | None = None,
+        temporary: bool = False,
+        thinking_level: ThinkingLevel | str | None = None,
+        skills: Skill | str | Sequence[Skill | str] | None = None,
+        tool: MediaTool | str | Sequence[MediaTool | str] | None = None,
+        image_options: ImageOptions | dict[str, Any] | None = None,
+        video_options: VideoOptions | dict[str, Any] | None = None,
+        music_options: MusicOptions | dict[str, Any] | None = None,
+        turn_index: int | None = None,
+        rid: str | None = None,
+        rcid: str | None = None,
+        history_limit: int = 20,
+        **kwargs,
+    ) -> AsyncGenerator[ModelOutput, None]:
+        """Streaming version of :meth:`edit_prompt`."""
+        if not self.cid:
+            raise ValueError("edit_prompt requires a chat with an existing chat id.")
+        edit_parent_rid, edit_parent_rcid = await self._resolve_edit_parent(
+            turn_index, rid, rcid, history_limit
+        )
+        async for chunk in self.geminiclient.generate_content_stream(
+            prompt=prompt,
+            files=files,
+            model=self.model,
+            skills=self.geminiclient._combined_skill_ids(self.skills, skills),
+            chat=self,
+            temporary=temporary,
+            thinking_level=thinking_level,
+            tool=tool,
+            image_options=image_options,
+            video_options=video_options,
+            music_options=music_options,
+            edit_prompt=True,
+            task_mode=self._task_mode,
+            edit_parent_rid=edit_parent_rid,
+            edit_parent_rcid=edit_parent_rcid,
+            **kwargs,
+        ):
+            yield chunk
 
     async def send_message_stream(
         self,
@@ -2511,6 +2997,7 @@ class ChatSession:
         image_options: ImageOptions | dict[str, Any] | None = None,
         video_options: VideoOptions | dict[str, Any] | None = None,
         music_options: MusicOptions | dict[str, Any] | None = None,
+        task_mode: bool | None = None,
         **kwargs,
     ) -> AsyncGenerator[ModelOutput, None]:
         """Generates contents with prompt in streaming mode within this chat session.
@@ -2539,6 +3026,9 @@ class ChatSession:
             Single-select aspect ratio/format options for `tool="video"`.
         music_options: `MusicOptions | dict`, optional
             Single-select duration/vocals/genre options for `tool="music"`.
+        task_mode: `bool | None`, optional
+            Run in Tasks mode; defaults to the session's current task
+            mode after it has been enabled once.
         kwargs: `dict`, optional
             Additional arguments passed to the streaming request.
 
@@ -2560,6 +3050,7 @@ class ChatSession:
             image_options=image_options,
             video_options=video_options,
             music_options=music_options,
+            task_mode=self._task_mode if task_mode is None else task_mode,
             **kwargs,
         ):
             yield output
@@ -2613,6 +3104,27 @@ class ChatSession:
             return None
 
         return await self.geminiclient.read_chat(self.cid, limit=limit)
+
+    async def get_goal(self) -> TaskGoal | None:
+        """Fetch the live Tasks/Remy goal for this conversation."""
+        if not self.cid:
+            return None
+        return await self.geminiclient.get_goal(self.cid)
+
+    async def mark_tasks_as_read(self) -> None:
+        """Mark Tasks for this conversation as read."""
+        if self.cid:
+            await self.geminiclient.mark_tasks_as_read(self.cid)
+
+    async def refresh_task_progress(self, limit: int = 10) -> TaskProgress | None:
+        """Read the conversation and return the latest task progress payload."""
+        history = await self.read_history(limit=limit)
+        if not history:
+            return None
+        for turn in history.turns:
+            if turn.role == "model" and turn.model_output and turn.model_output.task_progress:
+                return turn.model_output.task_progress
+        return None
 
     @property
     def metadata(self):

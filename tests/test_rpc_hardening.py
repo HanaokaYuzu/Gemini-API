@@ -126,7 +126,7 @@ class TestProtocolHardening(unittest.IsolatedAsyncioTestCase):
             await client.read_chat("c_abc")
 
         read_payload = json.loads(batch.call_args.args[0][0].payload)
-        assert read_payload == ["c_abc", 10, None, 1, [0], [4, 12], None, 1]
+        assert read_payload == ["c_abc", 10, None, 1, [0], [4, 52, 12], None, 1]
 
     async def test_read_chat_restores_deep_research_plan(self):
         plan_payload = [

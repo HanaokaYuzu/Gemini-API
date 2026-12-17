@@ -13,7 +13,10 @@ from gemini_webapi.types import (
     DeepResearchDocument,
     DeepResearchPlan,
     ModelOutput,
+    RemySchedule,
     RPCData,
+    TaskGoal,
+    TaskProgress,
 )
 from gemini_webapi.utils import (
     extract_deep_research_document,
@@ -26,6 +29,45 @@ from gemini_webapi.utils import (
 
 if TYPE_CHECKING:
     from curl_cffi.requests import Response
+
+
+def _collect_image_metadata(node: Any) -> list[list[Any]]:
+    """Find live rich generated-image metadata entries in a turn wrapper."""
+    found: list[list[Any]] = []
+    if not isinstance(node, list):
+        return found
+    if (
+        len(node) >= 10
+        and isinstance(node[1], list)
+        and node[1]
+        and isinstance(node[1][0], str)
+        and isinstance(node[3], list)
+        and bool(node[3])
+    ):
+        found.append(node)
+    for item in node:
+        if isinstance(item, list):
+            found.extend(_collect_image_metadata(item))
+    return found
+
+
+def _enrich_generated_images(generated_images: list[Any], conv_turn: Any) -> None:
+    """Attach full live image metadata (description/token) from wrapper field 12."""
+    entries = _collect_image_metadata(get_nested_value(conv_turn, [3, 12]))
+    if not entries:
+        return
+    by_id: dict[str, list[Any]] = {}
+    for entry in entries:
+        image_id = get_nested_value(entry, [1, 0])
+        if isinstance(image_id, str) and image_id:
+            by_id[image_id] = entry
+    for image in generated_images:
+        image_id = getattr(image, "image_id", "")
+        if entry := by_id.get(image_id):
+            image.raw_generation_data = entry
+            description = get_nested_value(entry, [1, 2]) or get_nested_value(entry, [3, 1])
+            if isinstance(description, str) and description:
+                image.alt = description
 
 
 def _rpc_error_detail(response_text: str, target_id: str) -> str | None:
@@ -63,6 +105,8 @@ class ChatMixin:
 
     if TYPE_CHECKING:
         # Provided by GeminiClient, which composes this mixin
+        timezone: str
+
         async def _batch_execute(
             self,
             payloads: list[RPCData],
@@ -176,12 +220,13 @@ class ChatMixin:
                     rpcid=GRPC.LIST_CONVERSATION_TURNS,
                     # Live hNvQHb payload: [cid, page_size, next_page_token,
                     # request_source=1, H1c{1: is_dark_theme=false},
-                    # client_capabilities=[4,12], unused, feature_flag=1].
+                    # client_capabilities=[4,52,12], unused, feature_flag=1].
                     payload=msgspec.json.encode(
-                        [cid, limit, None, 1, [0], [4, 12], None, 1]
+                        [cid, limit, None, 1, [0], [4, 52, 12], None, 1]
                     ).decode("utf-8"),
                 ),
-            ]
+            ],
+            source_path=f"/app/{cid.removeprefix('c_')}",
         )
         bodies = list(self._parse_rpc_results(response.text, GRPC.LIST_CONVERSATION_TURNS))
         if not bodies:
@@ -256,7 +301,9 @@ class ChatMixin:
                             generated_media,
                             citations,
                             canvas_artifacts,
+                            task_progress,
                         ) = self._parse_candidate(candidate_data, cid, rid, rcid)
+                        _enrich_generated_images(generated_images, conv_turn)
                         plan_data = extract_deep_research_plan(candidate_data, fallback_text=text)
                         plan = (
                             DeepResearchPlan(**plan_data, metadata=[cid, rid], cid=cid)
@@ -264,6 +311,11 @@ class ChatMixin:
                             else None
                         )
                         document = DeepResearchDocument(**doc_data) if doc_data else None
+                        wrapper_progress = TaskProgress.from_events(
+                            get_nested_value(conv_turn, [3, 4])
+                        )
+                        if wrapper_progress is not None:
+                            task_progress = wrapper_progress
 
                         output_candidates.append(
                             Candidate(
@@ -280,6 +332,7 @@ class ChatMixin:
                                 citations=citations,
                                 deep_research_plan=plan,
                                 deep_research_document=document,
+                                task_progress=task_progress,
                             )
                         )
                     if output_candidates:
@@ -384,7 +437,8 @@ class ChatMixin:
                     rpcid=GRPC.DELETE_CONVERSATION,
                     payload=msgspec.json.encode([cid]).decode("utf-8"),
                 ),
-            ]
+            ],
+            source_path=f"/app/{cid.removeprefix('c_')}",
         )
         if not list(self._parse_rpc_results(response.text, GRPC.DELETE_CONVERSATION)):
             detail = _rpc_error_detail(response.text, GRPC.DELETE_CONVERSATION)
@@ -401,4 +455,232 @@ class ChatMixin:
                     payload=msgspec.json.encode([cid, [1, None, 0, 1]]).decode("utf-8"),
                 ),
             ]
+        )
+
+    async def get_goal(self, cid: str) -> TaskGoal | None:
+        """Fetch the live Tasks/Remy goal attached to a conversation (mXV10b)."""
+        self._check_account_status(raise_error=True)
+        response = await self._batch_execute(
+            [
+                RPCData(
+                    rpcid=GRPC.GET_REMY_GOAL,
+                    payload=msgspec.json.encode([cid]).decode("utf-8"),
+                ),
+            ]
+        )
+        bodies = list(self._parse_rpc_results(response.text, GRPC.GET_REMY_GOAL))
+        if bodies:
+            raw = bodies[0]
+            if isinstance(raw, list) and len(raw) == 1 and isinstance(raw[0], list):
+                raw = raw[0]
+            return TaskGoal.from_rpc(raw)
+        detail = _rpc_error_detail(response.text, GRPC.GET_REMY_GOAL)
+        if detail and "1005" in detail:
+            return None
+        if detail:
+            raise APIError(f"Failed to fetch goal for {cid!r}: {detail}", response=response)
+        return None
+
+    async def list_goals(self) -> list[TaskGoal]:
+        """List Remy goals returned by the live I4z33b RPC."""
+        self._check_account_status(raise_error=True)
+        response = await self._batch_execute([RPCData(rpcid=GRPC.LIST_GOALS, payload="[]")])
+        goals: list[TaskGoal] = []
+        for body in self._parse_rpc_results(response.text, GRPC.LIST_GOALS):
+            if not isinstance(body, list):
+                continue
+            for item in body:
+                goal = TaskGoal.from_rpc(item)
+                if goal is not None:
+                    goals.append(goal)
+        return goals
+
+    @staticmethod
+    def _parse_remy_goal_list(bodies: list[Any]) -> list[TaskGoal]:
+        goals: list[TaskGoal] = []
+
+        def walk(node: Any, depth: int = 0) -> None:
+            if depth > 3 or not isinstance(node, list) or not node:
+                return
+            if isinstance(node[0], str):
+                goal = TaskGoal.from_rpc(node)
+                if goal is not None:
+                    goals.append(goal)
+                return
+            if all(isinstance(item, list) and item and isinstance(item[0], str) for item in node):
+                for item in node:
+                    goal = TaskGoal.from_rpc(item)
+                    if goal is not None:
+                        goals.append(goal)
+                return
+            for item in node:
+                if isinstance(item, list):
+                    walk(item, depth + 1)
+
+        for body in bodies:
+            walk(body)
+        return goals
+
+    async def list_remy_goals(self) -> list[TaskGoal]:
+        """List live Remy goals (GS7W1) for Tasks conversations."""
+        self._check_account_status(raise_error=True)
+        response = await self._batch_execute([RPCData(rpcid=GRPC.LIST_REMY_GOALS, payload="[]")])
+        bodies = list(self._parse_rpc_results(response.text, GRPC.LIST_REMY_GOALS))
+        return self._parse_remy_goal_list(bodies)
+
+    async def search_remy_goals(self, query: str) -> list[TaskGoal]:
+        """Search live Remy goals by query string (cf1Ioc)."""
+        self._check_account_status(raise_error=True)
+        response = await self._batch_execute(
+            [
+                RPCData(
+                    rpcid=GRPC.SEARCH_REMY_GOALS,
+                    payload=msgspec.json.encode([query]).decode("utf-8"),
+                ),
+            ]
+        )
+        bodies = list(self._parse_rpc_results(response.text, GRPC.SEARCH_REMY_GOALS))
+        return self._parse_remy_goal_list(bodies)
+
+    async def get_goal_details(self, cid: str) -> Any:
+        """Fetch live goal details for a conversation (C3Ol1d)."""
+        self._check_account_status(raise_error=True)
+        response = await self._batch_execute(
+            [
+                RPCData(
+                    rpcid=GRPC.GET_GOAL_DETAILS,
+                    payload=msgspec.json.encode([cid, None, None, 0]).decode("utf-8"),
+                ),
+            ]
+        )
+        bodies = list(self._parse_rpc_results(response.text, GRPC.GET_GOAL_DETAILS))
+        return bodies[0] if bodies else None
+
+    async def mark_tasks_as_read(self, cid: str) -> None:
+        """Mark Tasks in a conversation as read (k81mDb)."""
+        self._check_account_status(raise_error=True)
+        await self._batch_execute(
+            [
+                RPCData(
+                    rpcid=GRPC.MARK_TASKS_AS_READ,
+                    payload=msgspec.json.encode([cid]).decode("utf-8"),
+                ),
+            ]
+        )
+
+    async def list_remy_schedules(self) -> list[RemySchedule]:
+        """List live scheduled Tasks (Ey90Ac, /scheduled page)."""
+        self._check_account_status(raise_error=True)
+        response = await self._batch_execute(
+            [RPCData(rpcid=GRPC.LIST_REMY_SCHEDULES, payload="[]")],
+            source_path="/scheduled",
+        )
+        schedules: list[RemySchedule] = []
+        for body in self._parse_rpc_results(response.text, GRPC.LIST_REMY_SCHEDULES):
+            if not isinstance(body, list) or not body:
+                continue
+            raw_list = body[0]
+            if not isinstance(raw_list, list):
+                continue
+            for item in raw_list:
+                schedule = RemySchedule.from_rpc(item)
+                if schedule is not None:
+                    schedules.append(schedule)
+        return schedules
+
+    async def get_remy_schedule(self, schedule_id: str) -> RemySchedule | None:
+        """Read one scheduled Task by id (Mfr55e)."""
+        self._check_account_status(raise_error=True)
+        response = await self._batch_execute(
+            [
+                RPCData(
+                    rpcid=GRPC.READ_REMY_SCHEDULE,
+                    payload=msgspec.json.encode([schedule_id]).decode("utf-8"),
+                ),
+            ],
+            source_path="/scheduled",
+        )
+        for body in self._parse_rpc_results(response.text, GRPC.READ_REMY_SCHEDULE):
+            schedule = RemySchedule.from_rpc(body)
+            if schedule is not None:
+                return schedule
+        return None
+
+    async def create_remy_schedule(
+        self,
+        title: str,
+        prompt: str,
+        *,
+        description: str = "",
+        schedule_spec: Any = None,
+        timezone: str | None = None,
+        status: int = 1,
+    ) -> RemySchedule | None:
+        """Create a scheduled Task using the live mDJkAd shape."""
+        self._check_account_status(raise_error=True)
+        schedule: list[Any] = [None] * 25
+        schedule[0] = ""
+        schedule[1] = title
+        schedule[2] = None
+        schedule[3] = schedule_spec if schedule_spec is not None else [[5]]
+        schedule[6] = timezone or self.timezone
+        schedule[7] = prompt
+        schedule[8] = description
+        schedule[9] = status
+        schedule[24] = 1
+        response = await self._batch_execute(
+            [
+                RPCData(
+                    rpcid=GRPC.CREATE_REMY_SCHEDULE,
+                    payload=msgspec.json.encode([schedule]).decode("utf-8"),
+                ),
+            ],
+            source_path="/scheduled",
+        )
+        for body in self._parse_rpc_results(response.text, GRPC.CREATE_REMY_SCHEDULE):
+            created = RemySchedule.from_rpc(body)
+            if created is not None:
+                return created
+        return None
+
+    async def update_remy_schedule(
+        self, schedule: RemySchedule, **changes: Any
+    ) -> RemySchedule | None:
+        """Update a scheduled Task (xrJXie); also used for pause/resume."""
+        self._check_account_status(raise_error=True)
+        payload = schedule.update_payload(**changes)
+        response = await self._batch_execute(
+            [
+                RPCData(
+                    rpcid=GRPC.UPDATE_REMY_SCHEDULE,
+                    payload=msgspec.json.encode([payload]).decode("utf-8"),
+                ),
+            ],
+            source_path="/scheduled",
+        )
+        for body in self._parse_rpc_results(response.text, GRPC.UPDATE_REMY_SCHEDULE):
+            updated = RemySchedule.from_rpc(body)
+            if updated is not None:
+                return updated
+        return None
+
+    async def pause_remy_schedule(self, schedule: RemySchedule) -> RemySchedule | None:
+        """Pause a scheduled Task (live status=2)."""
+        return await self.update_remy_schedule(schedule, status=2, enabled=False)
+
+    async def resume_remy_schedule(self, schedule: RemySchedule) -> RemySchedule | None:
+        """Resume a paused scheduled Task (live status=1)."""
+        return await self.update_remy_schedule(schedule, status=1, enabled=True)
+
+    async def delete_remy_schedule(self, schedule_id: str) -> None:
+        """Delete a scheduled Task (CK9lTc)."""
+        self._check_account_status(raise_error=True)
+        await self._batch_execute(
+            [
+                RPCData(
+                    rpcid=GRPC.DELETE_REMY_SCHEDULE,
+                    payload=msgspec.json.encode([schedule_id]).decode("utf-8"),
+                ),
+            ],
+            source_path="/scheduled",
         )

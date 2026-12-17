@@ -5,7 +5,8 @@ from __future__ import annotations
 import argparse
 import asyncio
 import hashlib
-from collections.abc import AsyncGenerator, Awaitable, Callable
+import json
+from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlparse
@@ -124,6 +125,22 @@ def _print_images(output: ModelOutput | None) -> None:
             print(f"  {image.url}")
 
 
+def _print_task_progress(output: ModelOutput | None) -> None:
+    progress = output.task_progress if output else None
+    if progress is None:
+        return
+    print("\n---\nTask progress:")
+    if progress.title:
+        print(f"  Title: {progress.title}")
+    if progress.description:
+        print(f"  Summary: {progress.description}")
+    if progress.steps:
+        print("  Steps:")
+        for step in progress.steps:
+            print(f"    - {step}")
+    print(f"  Completed: {'yes' if progress.completed else 'no'}")
+
+
 def _print_chat_id(output: ModelOutput | None) -> None:
     if output and output.metadata and output.metadata[0]:
         print(f"\n---\nChat ID: {output.metadata[0]}")
@@ -162,12 +179,27 @@ async def cmd_ask(args: argparse.Namespace) -> int:
     client, file_cookies = await _init_client(args)
     try:
         files = [args.image] if getattr(args, "image", None) else None
+        temporary = getattr(args, "temporary", False)
+        task_mode = getattr(args, "task_mode", False)
         output = await _run_generation(
             args,
-            lambda: client.generate_content(args.prompt, files=files, model=args.model),
-            lambda: client.generate_content_stream(args.prompt, files=files, model=args.model),
+            lambda: client.generate_content(
+                args.prompt,
+                files=files,
+                model=args.model,
+                temporary=temporary,
+                task_mode=task_mode,
+            ),
+            lambda: client.generate_content_stream(
+                args.prompt,
+                files=files,
+                model=args.model,
+                temporary=temporary,
+                task_mode=task_mode,
+            ),
         )
         _print_images(output)
+        _print_task_progress(output)
         _print_chat_id(output)
         return 0
     finally:
@@ -183,14 +215,255 @@ async def cmd_reply(args: argparse.Namespace) -> int:
             chat_kwargs["metadata"] = list(latest.metadata)
             chat_kwargs["rcid"] = latest.rcid
         chat = client.start_chat(**chat_kwargs)
+        temporary = getattr(args, "temporary", False)
+        task_mode = True if getattr(args, "task_mode", False) else None
 
         output = await _run_generation(
             args,
-            lambda: chat.send_message(args.prompt),
-            lambda: chat.send_message_stream(args.prompt),
+            lambda: chat.send_message(
+                args.prompt,
+                temporary=temporary,
+                task_mode=task_mode,
+            ),
+            lambda: chat.send_message_stream(
+                args.prompt,
+                temporary=temporary,
+                task_mode=task_mode,
+            ),
         )
         _print_images(output)
+        _print_task_progress(output)
         print(f"\n---\nChat ID: {args.chat_id}")
+        return 0
+    finally:
+        await _cleanup(client, args, file_cookies)
+
+
+async def cmd_edit(args: argparse.Namespace) -> int:
+    client, file_cookies = await _init_client(args)
+    try:
+        files = [args.image] if getattr(args, "image", None) else None
+        temporary = getattr(args, "temporary", False)
+        turn_index = getattr(args, "turn_index", None)
+        chat = client.start_chat(cid=args.chat_id, model=args.model)
+        output = await _run_generation(
+            args,
+            lambda: chat.edit_prompt(
+                args.prompt,
+                files=files,
+                temporary=temporary,
+                turn_index=turn_index,
+            ),
+            lambda: chat.edit_prompt_stream(
+                args.prompt,
+                files=files,
+                temporary=temporary,
+                turn_index=turn_index,
+            ),
+        )
+        _print_images(output)
+        _print_task_progress(output)
+        print(f"\n---\nChat ID: {args.chat_id}")
+        return 0
+    finally:
+        await _cleanup(client, args, file_cookies)
+
+
+async def cmd_image_edit(args: argparse.Namespace) -> int:
+    client, file_cookies = await _init_client(args)
+    try:
+        history = await client.read_chat(args.chat_id, limit=args.max_turns)
+        images: list[GeneratedImage] = []
+        if history:
+            for turn in history.turns:
+                if turn.role == "model" and turn.model_output:
+                    images = [
+                        image
+                        for image in turn.model_output.images
+                        if isinstance(image, GeneratedImage)
+                    ]
+                    if images:
+                        break
+        if not images:
+            raise SystemExit(f"No generated image found for chat {args.chat_id}.")
+        if args.image_index < 0 or args.image_index >= len(images):
+            raise SystemExit(
+                f"Image index {args.image_index} out of range; found {len(images)} image(s)."
+            )
+        output = await images[args.image_index].edit(args.prompt)
+        if output.text:
+            print(output.text)
+        _print_images(output)
+        print(f"\n---\nChat ID: {args.chat_id}")
+        return 0
+    finally:
+        await _cleanup(client, args, file_cookies)
+
+
+async def cmd_quota(args: argparse.Namespace) -> int:
+    client, file_cookies = await _init_client(args)
+    try:
+        usage = await client.fetch_usage_info()
+        if not usage:
+            print("No usage information found.")
+            return 0
+        print(f"Tier: {usage.get('subscription_tier')}")
+        for pool in usage.get("pools", []):
+            label = pool.get("window") or pool.get("pool_type") or "?"
+            percent = pool.get("usage_percentage")
+            credits = pool.get("remaining_credits")
+            resets_at = pool.get("window_refreshes_at")
+            resets = f" (resets {resets_at})" if resets_at else ""
+            print(f"  {label:<12} {percent}% used, {credits} credits left{resets}")
+        if extra := client.extra_quota:
+            state = "BLOCKED" if extra.get("is_blocked") else "ok"
+            reset = extra.get("reset_time")
+            suffix = f" (resets {reset})" if reset else ""
+            print(f"Extra features: {state} ({extra.get('usage_percentage')}% used){suffix}")
+        return 0
+    finally:
+        await _cleanup(client, args, file_cookies)
+
+
+def _print_goals(goals: Sequence[object]) -> None:
+    if not goals:
+        print("No task goals found.")
+        return
+    for goal in goals:
+        updated = getattr(goal, "updated_at", None)
+        updated_text = updated.isoformat() if updated is not None else ""
+        print(
+            f"{getattr(goal, 'cid', '')}  {getattr(goal, 'title', '')}  "
+            f"status={getattr(goal, 'status', None)}  updated={updated_text}"
+        )
+        if prompt := getattr(goal, "prompt", ""):
+            print(f"  prompt: {prompt}")
+
+
+def _print_schedule(schedule: object | None) -> None:
+    if schedule is None:
+        print("No schedule found.")
+        return
+    state = "paused" if getattr(schedule, "paused", False) else "enabled"
+    print(f"  ID: {getattr(schedule, 'id', '')}")
+    print(f"  Title: {getattr(schedule, 'title', '')}")
+    print(f"  Status: {state}")
+    if human := getattr(schedule, "human_schedule", ""):
+        print(f"  Schedule: {human}")
+    if timezone := getattr(schedule, "timezone", ""):
+        print(f"  Timezone: {timezone}")
+    if description := getattr(schedule, "description", ""):
+        print(f"  Description: {description}")
+    if prompt := getattr(schedule, "prompt", ""):
+        print(f"  Prompt: {prompt}")
+
+
+async def cmd_tasks_list(args: argparse.Namespace) -> int:
+    client, file_cookies = await _init_client(args)
+    try:
+        _print_goals(await client.list_remy_goals())
+        return 0
+    finally:
+        await _cleanup(client, args, file_cookies)
+
+
+async def cmd_tasks_search(args: argparse.Namespace) -> int:
+    client, file_cookies = await _init_client(args)
+    try:
+        _print_goals(await client.search_remy_goals(args.query))
+        return 0
+    finally:
+        await _cleanup(client, args, file_cookies)
+
+
+async def cmd_tasks_goal(args: argparse.Namespace) -> int:
+    client, file_cookies = await _init_client(args)
+    try:
+        goal = await client.get_goal(args.chat_id)
+        if goal is None:
+            print("No task goal found.")
+        else:
+            _print_goals([goal])
+        return 0
+    finally:
+        await _cleanup(client, args, file_cookies)
+
+
+async def cmd_tasks_schedules(args: argparse.Namespace) -> int:
+    client, file_cookies = await _init_client(args)
+    try:
+        schedules = await client.list_remy_schedules()
+        if not schedules:
+            print("No scheduled tasks found.")
+            return 0
+        for schedule in schedules:
+            _print_schedule(schedule)
+            print()
+        return 0
+    finally:
+        await _cleanup(client, args, file_cookies)
+
+
+async def cmd_tasks_schedule_read(args: argparse.Namespace) -> int:
+    client, file_cookies = await _init_client(args)
+    try:
+        _print_schedule(await client.get_remy_schedule(args.schedule_id))
+        return 0
+    finally:
+        await _cleanup(client, args, file_cookies)
+
+
+async def cmd_tasks_schedule_create(args: argparse.Namespace) -> int:
+    client, file_cookies = await _init_client(args)
+    try:
+        schedule_spec = None
+        if args.schedule_spec:
+            try:
+                schedule_spec = json.loads(args.schedule_spec)
+            except json.JSONDecodeError as exc:
+                raise SystemExit(f"Invalid --schedule-spec JSON: {exc}") from exc
+        created = await client.create_remy_schedule(
+            args.title,
+            args.prompt,
+            description=args.description,
+            schedule_spec=schedule_spec,
+            timezone=args.timezone,
+        )
+        _print_schedule(created)
+        return 0
+    finally:
+        await _cleanup(client, args, file_cookies)
+
+
+async def cmd_tasks_schedule_pause(args: argparse.Namespace) -> int:
+    client, file_cookies = await _init_client(args)
+    try:
+        schedule = await client.get_remy_schedule(args.schedule_id)
+        if schedule is None:
+            raise SystemExit(f"No schedule found for {args.schedule_id}.")
+        _print_schedule(await client.pause_remy_schedule(schedule))
+        return 0
+    finally:
+        await _cleanup(client, args, file_cookies)
+
+
+async def cmd_tasks_schedule_resume(args: argparse.Namespace) -> int:
+    client, file_cookies = await _init_client(args)
+    try:
+        schedule = await client.get_remy_schedule(args.schedule_id)
+        if schedule is None:
+            raise SystemExit(f"No schedule found for {args.schedule_id}.")
+        _print_schedule(await client.resume_remy_schedule(schedule))
+        return 0
+    finally:
+        await _cleanup(client, args, file_cookies)
+
+
+async def cmd_tasks_schedule_delete(args: argparse.Namespace) -> int:
+    client, file_cookies = await _init_client(args)
+    try:
+        await client.delete_remy_schedule(args.schedule_id)
+        print(f"Deleted schedule {args.schedule_id}")
         return 0
     finally:
         await _cleanup(client, args, file_cookies)
@@ -475,11 +748,84 @@ def build_parser() -> argparse.ArgumentParser:
     p_ask.add_argument("prompt", help="Prompt text")
     p_ask.add_argument("--no-stream", action="store_true")
     p_ask.add_argument("--image", default=None)
+    p_ask.add_argument(
+        "--temporary",
+        action="store_true",
+        help="Do not save the chat in Gemini history",
+    )
+    p_ask.add_argument(
+        "--task-mode",
+        action="store_true",
+        help="Run the prompt in Tasks mode with progress",
+    )
 
     p_reply = sub.add_parser("reply", help="Continue chat")
     p_reply.add_argument("chat_id", help="Chat ID (c_...)")
     p_reply.add_argument("prompt", help="Prompt text")
     p_reply.add_argument("--no-stream", action="store_true")
+    p_reply.add_argument(
+        "--temporary",
+        action="store_true",
+        help="Do not save the chat in Gemini history",
+    )
+    p_reply.add_argument(
+        "--task-mode",
+        action="store_true",
+        help="Continue in Tasks mode with progress",
+    )
+
+    p_edit = sub.add_parser("edit", help="Edit a user prompt and regenerate")
+    p_edit.add_argument("chat_id", help="Chat ID (c_...)")
+    p_edit.add_argument("prompt", help="Replacement prompt text")
+    p_edit.add_argument("--image", default=None)
+    p_edit.add_argument("--no-stream", action="store_true")
+    p_edit.add_argument(
+        "--turn-index",
+        type=int,
+        default=None,
+        help="Chronological user prompt index (0 = oldest) to resolve its parent turn",
+    )
+    p_edit.add_argument(
+        "--temporary",
+        action="store_true",
+        help="Do not save the chat in Gemini history",
+    )
+
+    p_image_edit = sub.add_parser("image-edit", help="Edit a generated image from a chat")
+    p_image_edit.add_argument("chat_id", help="Chat ID (c_...)")
+    p_image_edit.add_argument("prompt", help="Image edit instruction")
+    p_image_edit.add_argument("--image-index", type=int, default=0)
+    p_image_edit.add_argument("--max-turns", type=int, default=10)
+
+    sub.add_parser("quota", help="Show usage pools and recovery windows")
+
+    p_tasks = sub.add_parser("tasks", help="Tasks goals and schedules")
+    tasks_sub = p_tasks.add_subparsers(dest="tasks_command")
+    tasks_sub.add_parser("list", help="List task goals")
+    p_tasks_search = tasks_sub.add_parser("search", help="Search task goals")
+    p_tasks_search.add_argument("query")
+    p_tasks_goal = tasks_sub.add_parser("goal", help="Fetch the task goal for a chat")
+    p_tasks_goal.add_argument("chat_id")
+    tasks_sub.add_parser("schedules", help="List scheduled tasks")
+    p_schedule_read = tasks_sub.add_parser("schedule-read", help="Read a scheduled task")
+    p_schedule_read.add_argument("schedule_id")
+    p_schedule_create = tasks_sub.add_parser("schedule-create", help="Create a scheduled task")
+    p_schedule_create.add_argument("title")
+    p_schedule_create.add_argument("prompt")
+    p_schedule_create.add_argument("--description", default="")
+    p_schedule_create.add_argument(
+        "--schedule-spec",
+        default=None,
+        help="JSON schedule specification (defaults to the live daily shape)",
+    )
+    p_schedule_create.add_argument("--timezone", default=None)
+    for action, help_text in (
+        ("schedule-pause", "Pause a scheduled task"),
+        ("schedule-resume", "Resume a paused scheduled task"),
+        ("schedule-delete", "Delete a scheduled task"),
+    ):
+        p_schedule_action = tasks_sub.add_parser(action, help=help_text)
+        p_schedule_action.add_argument("schedule_id")
 
     p_research = sub.add_parser("research", help="Deep research")
     research_sub = p_research.add_subparsers(dest="research_command")
@@ -512,9 +858,12 @@ async def run(args: argparse.Namespace) -> int:
     commands = {
         "ask": cmd_ask,
         "download": cmd_download,
+        "edit": cmd_edit,
+        "image-edit": cmd_image_edit,
         "inspect": cmd_inspect,
         "list": cmd_list,
         "models": cmd_models,
+        "quota": cmd_quota,
         "read": cmd_read,
         "reply": cmd_reply,
     }
@@ -532,7 +881,29 @@ async def run(args: argparse.Namespace) -> int:
         ):
             return await command(args)
         raise SystemExit("Usage: research {send|check|get}")
-    raise SystemExit("Usage: gemini-webapi {ask|reply|research|list|read|models|download|inspect}")
+    if args.command == "tasks":
+        tasks_commands = {
+            "list": cmd_tasks_list,
+            "search": cmd_tasks_search,
+            "goal": cmd_tasks_goal,
+            "schedules": cmd_tasks_schedules,
+            "schedule-read": cmd_tasks_schedule_read,
+            "schedule-create": cmd_tasks_schedule_create,
+            "schedule-pause": cmd_tasks_schedule_pause,
+            "schedule-resume": cmd_tasks_schedule_resume,
+            "schedule-delete": cmd_tasks_schedule_delete,
+        }
+        tasks_command = getattr(args, "tasks_command", None)
+        if isinstance(tasks_command, str) and (command := tasks_commands.get(tasks_command)):
+            return await command(args)
+        raise SystemExit(
+            "Usage: tasks {list|search|goal|schedules|schedule-read|"
+            "schedule-create|schedule-pause|schedule-resume|schedule-delete}"
+        )
+    raise SystemExit(
+        "Usage: gemini-webapi {ask|reply|edit|image-edit|research|list|read|"
+        "models|download|inspect|quota|tasks}"
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
