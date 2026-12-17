@@ -75,6 +75,9 @@ class TestModelHeader(unittest.TestCase):
         assert message[1] == 1
         assert get_string(message, [5]) == "95a4c0abcba24364"
         assert get_string(message, [7]) == "en-GB"
+        assert message[8] == 0
+        assert message[12] == 1
+        assert 13 not in message
         assert message[15] == 8
         assert 16 not in message
         assert get_string(message, [17]) == "359D5237-CF72-480C-B8E7-2D164264D380"
@@ -137,6 +140,88 @@ class TestModelHeader(unittest.TestCase):
             binary = parse_message(base64.b64decode(build_model_header_bin(context)))
             assert binary[16] == expected
 
+    def test_headers_carry_temporary_chat_flag(self):
+        base = self._context()
+        temporary = ModelHeaderContext(
+            model_id=base.model_id,
+            model_number=base.model_number,
+            capacity=base.capacity,
+            thinking=base.thinking,
+            thinking_level=base.thinking_level,
+            temporary=True,
+            language=base.language,
+            build_label=base.build_label,
+            session_uuid=base.session_uuid,
+            timezone=base.timezone,
+            capability_ids=list(base.capability_ids),
+            slug=base.slug,
+        )
+        json_header = json.loads(build_model_header_json(temporary))
+        binary = parse_message(base64.b64decode(build_model_header_bin(temporary)))
+        assert json_header[7] == 1
+        assert binary[8] == 1
+
+        headers = build_model_headers(temporary, session_uuid="OVERRIDE-UUID")
+        rebuilt = parse_message(base64.b64decode(headers["x-goog-ext-525001261-bin"]))
+        assert rebuilt[8] == 1
+        assert get_string(rebuilt, [17]) == "OVERRIDE-UUID"
+
+    def test_binary_header_capacity_oneof_uses_promo_field_13(self):
+        base = self._context()
+        promo = ModelHeaderContext(
+            model_id=base.model_id,
+            model_number=base.model_number,
+            capacity=2,
+            capacity_field=13,
+            thinking=base.thinking,
+            thinking_level=base.thinking_level,
+            language=base.language,
+            build_label=base.build_label,
+            session_uuid=base.session_uuid,
+            timezone=base.timezone,
+            capability_ids=list(base.capability_ids),
+            slug=base.slug,
+        )
+        binary = parse_message(base64.b64decode(build_model_header_bin(promo)))
+        assert binary[13] == 2
+        assert 12 not in binary
+
+        headers = build_model_headers(promo, session_uuid="OVERRIDE-UUID")
+        rebuilt = parse_message(base64.b64decode(headers["x-goog-ext-525001261-bin"]))
+        assert rebuilt[13] == 2
+        assert 12 not in rebuilt
+        assert get_string(rebuilt, [17]) == "OVERRIDE-UUID"
+
+
+class TestComputeCapacity(unittest.TestCase):
+    def test_matches_account_flag_priorities(self):
+        cases = (
+            ([9, 17, 38], [], (1, 12)),
+            ([9, 16], [], (3, 12)),
+            ([9], [106], (3, 12)),
+            ([9], [198], (6, 12)),
+            ([8], [198], (6, 12)),
+            ([8], [], (2, 12)),
+            ([9], [19], (2, 12)),
+            ([9], [19, 106], (3, 12)),
+            ([9], [115], (4, 12)),
+            ([9], [115, 198], (6, 12)),
+            ([9, 21], [], (1, 13)),
+            ([9, 22], [], (2, 13)),
+            ([9, 21, 22], [], (1, 13)),
+            ([8, 21], [], (1, 13)),
+            ([9, 21], [115], (1, 13)),
+            ([16, 21], [], (3, 12)),
+            ([9, 22], [198], (6, 12)),
+            ([9, 21, 22], [106], (3, 12)),
+        )
+        for tier_flags, capability_flags, expected in cases:
+            assert AvailableModel.compute_capacity(tier_flags, capability_flags) == expected, (
+                tier_flags,
+                capability_flags,
+                expected,
+            )
+
 
 class TestAvailableModelSlug(unittest.TestCase):
     def test_slug_aliases_cover_carbon(self):
@@ -172,7 +257,7 @@ class TestAvailableModelSlug(unittest.TestCase):
                     None,
                     False,
                     "",
-                    3,
+                    0,
                 ]
             )
             assert model is not None
@@ -235,6 +320,7 @@ class TestAvailableModelSlug(unittest.TestCase):
             ]
         )
         assert model is not None
+        assert model.model_name == "gemini-auto"
         assert model.mode_category == 6
         assert model.thinking is False
         assert "auto" in model.aliases
@@ -242,6 +328,47 @@ class TestAvailableModelSlug(unittest.TestCase):
         client = GeminiClient()
         client._model_slugs = ["gemini-3-auto"]
         assert client._match_model_slug(model) == "gemini-auto"
+
+    def test_localized_labels_keep_english_model_names_and_display_names(self):
+        cases = (
+            ("Tự động", "Tự động", 6, "gemini-auto"),
+            ("Nhanh", "Nhanh", 1, "gemini-hydrogen"),
+            ("Suy nghĩ", "Suy nghĩ", 3, "gemini-neon"),
+            ("Chuyên sâu", "Chuyên sâu", 8, "gemini-carbon"),
+        )
+        for category_name, display_name, model_number, expected in cases:
+            model = AvailableModel.from_rpc(
+                [
+                    "model-id",
+                    category_name,
+                    "description",
+                    None,
+                    None,
+                    None,
+                    None,
+                    False,
+                    "",
+                    None,
+                    category_name,
+                    display_name,
+                    "description",
+                    None,
+                    None,
+                    False,
+                    "",
+                    model_number,
+                ]
+            )
+            assert model is not None
+            assert model.model_name == expected
+            assert model.display_name == display_name
+            assert model.mode_category == model_number
+            assert expected in model.aliases
+            localized_alias = f"gemini-{category_name.lower().replace(' ', '-')}"
+            assert localized_alias in model.aliases
+            client = GeminiClient()
+            client._model_registry[model.model_id] = model
+            assert client.resolve_model(localized_alias) is model
 
     def test_thinking_level_values_match_captured_web_enum(self):
         assert thinking_level_field(ThinkingLevel.LOW) == 1
@@ -1205,6 +1332,73 @@ class TestProcessSessionPayloads(unittest.TestCase):
         assert session.sid == "SID-123"
         assert session.gsessionid == "gsession-123"
         assert session.connected
+        assert session.client.post.await_args is not None
+        http_headers = session.client.post.await_args.kwargs["params"]["$httpHeaders"]
+        model_header_line = next(
+            line
+            for line in http_headers.split("\r\n")
+            if line.startswith("x-goog-ext-525001261-bin:")
+        )
+        binary = parse_message(base64.b64decode(model_header_line.split(":", 1)[1]))
+        assert binary[8] == 0
+
+    def test_connect_marks_temporary_chat_in_model_header(self):
+        session = self._session()
+        response = MagicMock()
+        response.status_code = 200
+        response.text = '51\n[[0,["c","SID-123","",8,15,30000]]]\n'
+        response.headers = {"x-http-session-id": "gsession-123"}
+        session.client.post = AsyncMock(return_value=response)
+        model = AvailableModel(
+            model_id="cf41b0e0dd7d53e5",
+            model_name="gemini-hydrogen",
+            display_name="Hydrogen",
+            description="",
+            capacity=1,
+            model_number=6,
+        )
+
+        asyncio.run(session.connect(model, temporary=True))
+
+        assert session.client.post.await_args is not None
+        http_headers = session.client.post.await_args.kwargs["params"]["$httpHeaders"]
+        model_header_line = next(
+            line
+            for line in http_headers.split("\r\n")
+            if line.startswith("x-goog-ext-525001261-bin:")
+        )
+        binary = parse_message(base64.b64decode(model_header_line.split(":", 1)[1]))
+        assert binary[8] == 1
+
+    def test_connect_uses_promo_capacity_field_13(self):
+        session = self._session()
+        response = MagicMock()
+        response.status_code = 200
+        response.text = '51\n[[0,["c","SID-123","",8,15,30000]]]\n'
+        response.headers = {"x-http-session-id": "gsession-123"}
+        session.client.post = AsyncMock(return_value=response)
+        model = AvailableModel(
+            model_id="cf41b0e0dd7d53e5",
+            model_name="gemini-auto",
+            display_name="Auto",
+            description="",
+            capacity=2,
+            capacity_field=13,
+            model_number=6,
+        )
+
+        asyncio.run(session.connect(model))
+
+        assert session.client.post.await_args is not None
+        http_headers = session.client.post.await_args.kwargs["params"]["$httpHeaders"]
+        model_header_line = next(
+            line
+            for line in http_headers.split("\r\n")
+            if line.startswith("x-goog-ext-525001261-bin:")
+        )
+        binary = parse_message(base64.b64decode(model_header_line.split(":", 1)[1]))
+        assert binary[13] == 2
+        assert 12 not in binary
 
     def test_prompt_payload_carries_skill_ids_and_attachments(self):
         session = self._session()

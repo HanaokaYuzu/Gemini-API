@@ -216,14 +216,20 @@ class ProcessSessionClient:
         }
 
     def _model_headers(
-        self, model: AvailableModel, thinking_level: str | None = None
+        self,
+        model: AvailableModel,
+        thinking_level: str | None = None,
+        *,
+        temporary: bool = False,
     ) -> dict[str, str]:
         ctx = ModelHeaderContext(
             model_id=model.model_id,
             model_number=model.model_number,
             capacity=model.capacity,
+            capacity_field=model.capacity_field,
             thinking=model.thinking,
             thinking_level=thinking_level_field(thinking_level),
+            temporary=temporary,
             language=self.language,
             build_label=self.build_label,
             session_uuid=self.session_uuid,
@@ -234,7 +240,13 @@ class ProcessSessionClient:
         )
         return build_model_headers(ctx)
 
-    async def connect(self, model: AvailableModel, *, thinking_level: str | None = None) -> None:
+    async def connect(
+        self,
+        model: AvailableModel,
+        *,
+        thinking_level: str | None = None,
+        temporary: bool = False,
+    ) -> None:
         """Open a WebChannel session and capture its SID/gsessionid."""
         if self.connected:
             return
@@ -242,7 +254,7 @@ class ProcessSessionClient:
         self.session_uuid = str(uuid.uuid4()).upper()
         self.request_uuid = str(uuid.uuid4()).upper()
         self._rid = random.randint(10000, 99999)
-        model_headers = self._model_headers(model, thinking_level)
+        model_headers = self._model_headers(model, thinking_level, temporary=temporary)
         http_headers = self._http_headers(model_headers)
         params = {
             "VER": "8",

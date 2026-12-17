@@ -73,8 +73,10 @@ class ModelHeaderContext:
     model_id: str = ""
     model_number: int = DEFAULT_MODEL_NUMBER
     capacity: int = 1
+    capacity_field: int = 12
     thinking: bool = False
     thinking_level: int = 1
+    temporary: bool = False
     language: str = "en"
     build_label: str | None = None
     session_uuid: str = ""
@@ -95,6 +97,8 @@ def build_model_header_json(ctx: ModelHeaderContext) -> str:
     header: list[object] = [None] * 29
     header[0] = 1
     header[6] = ctx.language
+    if ctx.temporary:
+        header[7] = 1
     header[8] = list(ctx.capability_ids)
     header[14] = ctx.model_number
     if ctx.thinking or ctx.thinking_level != 1:
@@ -121,9 +125,8 @@ def build_model_header_bin(ctx: ModelHeaderContext) -> str:
         1: 1,
         5: ctx.model_id,
         7: ctx.language,
-        8: 0,
+        8: 1 if ctx.temporary else 0,
         9: _capability_bytes(ctx.capability_ids),
-        12: ctx.capacity,
         15: ctx.model_number,
         17: ctx.session_uuid,
         18: {
@@ -140,6 +143,8 @@ def build_model_header_bin(ctx: ModelHeaderContext) -> str:
         28: ctx.timezone,
         29: {1: 1, 5: 1},
     }
+    # Capacity is a oneof between proto fields 12 (tier) and 13 (promo).
+    message[13 if ctx.capacity_field == 13 else 12] = ctx.capacity
     if ctx.thinking or ctx.thinking_level != 1:
         message[16] = ctx.thinking_level
     return _b64(encode_message(message))
@@ -180,8 +185,10 @@ def build_model_headers(
             model_id=ctx.model_id,
             model_number=ctx.model_number,
             capacity=ctx.capacity,
+            capacity_field=ctx.capacity_field,
             thinking=ctx.thinking,
             thinking_level=ctx.thinking_level,
+            temporary=ctx.temporary,
             language=ctx.language,
             build_label=ctx.build_label,
             session_uuid=session_uuid,

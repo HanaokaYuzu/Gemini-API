@@ -1328,6 +1328,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
             model_id=selected.model_id if selected is not None else "",
             model_number=selected.model_number if selected is not None else 6,
             capacity=selected.capacity if selected is not None else 1,
+            capacity_field=selected.capacity_field if selected is not None else 12,
             thinking=thinking or (selected.thinking if selected is not None else False),
             thinking_level=thinking_level_field(thinking_level),
             language=self.language,
@@ -1458,7 +1459,11 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
 
         process_session = self._ensure_process_session()
         async with self._ps_lock:
-            await process_session.connect(selected, thinking_level=thinking_level)
+            await process_session.connect(
+                selected,
+                thinking_level=thinking_level,
+                temporary=temporary,
+            )
             try:
                 cookie_header = self._cookie_header()
                 identity = self._botguard_identity()

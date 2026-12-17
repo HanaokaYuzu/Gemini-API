@@ -41,9 +41,11 @@ class AvailableModel(BaseModel):
     model_id: `str`
         Hex identifier of the model.
     model_name: `str`
-        User-friendly name of the model.
+        Stable English identifier of the model, independent of the account
+        language. Suitable for model selection, logging and API responses.
     display_name: `str`
-        Localised display name shown in the Gemini web UI.
+        Localised display name shown in the Gemini web UI. Display only; never
+        used when building requests.
     description: `str`
         Brief description of the model's capabilities.
     capacity: `int`
@@ -99,7 +101,12 @@ class AvailableModel(BaseModel):
 
     @staticmethod
     def compute_capacity(tier_flags: list, capability_flags: list) -> tuple[int, int]:
-        """Derive (capacity, capacity_field) from account flags.
+        """Derive the model-header capacity field from account flags.
+
+        ``tier`` (proto field 12) is derived from ``part_body[16]`` and
+        ``part_body[17]``; ``promo`` (proto field 13) comes from tier flags
+        21/22. Tier 3 and 6 override promo; other tiers defer to a non-zero
+        promo. Proto fields 12 and 13 form a oneof.
 
         Parameters
         ----------
@@ -111,23 +118,32 @@ class AvailableModel(BaseModel):
         Returns
         -------
         `tuple[int, int]`
-            A tuple of (capacity, capacity_field) for header construction.
+            A tuple of (value, proto_field) for header construction.
 
         """
-        # Highest priority: override capacity_field = 13
-        if 21 in tier_flags:
-            return 1, 13
-        if 22 in tier_flags:
-            return 2, 13
-
-        # Priority order: capacity_field = 12
-        if 115 in capability_flags:
-            return 4, 12  # Plus accounts
         if 16 in tier_flags or 106 in capability_flags:
-            return 3, 12  # Pro accounts (uncommon)
-        return (
-            (2, 12) if 8 in tier_flags or 19 in capability_flags else (1, 12)
-        )  # Pro accounts else Free accounts
+            tier = 3
+        elif 198 in capability_flags:
+            tier = 6
+        elif 8 in tier_flags or (19 in capability_flags and 106 not in capability_flags):
+            tier = 2
+        elif 115 in capability_flags:
+            tier = 4
+        else:
+            tier = 1
+
+        if 21 in tier_flags:
+            promo = 1
+        elif 22 in tier_flags:
+            promo = 2
+        else:
+            promo = 0
+
+        if tier in (3, 6):
+            return tier, 12
+        if promo:
+            return promo, 13
+        return tier, 12
 
     @classmethod
     def _derive_name_and_aliases(
@@ -139,7 +155,8 @@ class AvailableModel(BaseModel):
         model_number: int = 0,
     ) -> tuple[str, list[str]]:
         """Derive canonical `model_name` and lookup `aliases` dynamically and generically
-        without hardcoded model or category names.
+        without hardcoded model or category names. Known mode numbers map to
+        stable English identifiers regardless of the account language.
         """
         aliases_set: set[str] = set()
 
@@ -150,9 +167,11 @@ class AvailableModel(BaseModel):
         disp_clean = display_name.strip()
         slug_clean = slug.strip().lower()
 
-        for label in _MODE_ALIASES_BY_NUMBER.get(model_number, ()):
+        mode_labels = _MODE_ALIASES_BY_NUMBER.get(model_number, ())
+        for label in mode_labels:
             aliases_set.update({label, f"gemini-{label}"})
 
+        slug_short = ""
         if slug_clean and (slug_short := MODEL_PREFIX_RE.sub("", slug_clean).strip("-")):
             aliases_set.add(slug_short)
             aliases_set.add(f"gemini-{slug_short}")
@@ -164,16 +183,20 @@ class AvailableModel(BaseModel):
             aliases_set.add(f"gemini-{cat_slug}")
 
         disp_base = _DISPLAY_VERSION_PREFIX_RE.sub("", disp_clean).strip()
+        disp_slug = ""
         if disp_base:
             disp_slug = disp_base.lower().replace(" ", "-")
             aliases_set.add(disp_base.lower())
             aliases_set.add(disp_slug)
             aliases_set.add(f"gemini-{disp_slug}")
 
-        if cat_clean:
+        if mode_labels:
+            primary_name = f"gemini-{mode_labels[0]}"
+        elif slug_short and slug_short.isascii():
+            primary_name = f"gemini-{slug_short}"
+        elif cat_clean:
             primary_name = f"gemini-{cat_slug}"
         elif disp_base:
-            disp_slug = disp_base.lower().replace(" ", "-")
             primary_name = f"gemini-{disp_slug}"
         else:
             primary_name = f"gemini-{model_id}"
@@ -217,9 +240,11 @@ class AvailableModel(BaseModel):
         raw_number = get_nested_value(model_data, [17])
         if isinstance(raw_number, int):
             model_number = raw_number
+            mode_name_number = raw_number
         else:
             raw_secondary = get_nested_value(model_data, [9])
             model_number = raw_secondary if isinstance(raw_secondary, int) else 1
+            mode_name_number = 0
 
         # Only the session decides - an account may use every model it is shown, a guest may
         # only use the default one.
@@ -230,7 +255,7 @@ class AvailableModel(BaseModel):
             category_name=category_name,
             display_name=display_name,
             slug=slug,
-            model_number=model_number,
+            model_number=mode_name_number,
         )
         raw_thinking = get_nested_value(model_data, [15])
         if isinstance(raw_thinking, bool):
