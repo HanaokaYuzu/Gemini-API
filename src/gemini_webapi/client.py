@@ -108,7 +108,7 @@ _GEMINI_COOKIE_DOMAINS = {
     "COMPASS": ".gemini.google.com",
 }
 
-# The live /usage page embeds Relay persisted query assets whose query id changes
+# The /usage page embeds Relay persisted query assets whose query id changes
 # with frontend deployments, so resolve it from those assets instead of hardcoding it.
 _USAGE_QUERY_NAME_RE = re.compile(r"""name\s*:\s*([`'"])UsagePageQuery\1""")
 _USAGE_QUERY_ID_RE = re.compile(r"""(?<![A-Za-z0-9_$])id\s*:\s*([`'"])([A-Za-z0-9+/=_-]{16,})\1""")
@@ -158,7 +158,7 @@ _USAGE_POOL_LABELS = {
 
 
 def _extract_usage_query_signature(text: str) -> str | None:
-    """Extract the persisted Relay query id for the live ``UsagePageQuery``."""
+    """Extract the persisted Relay query id for ``UsagePageQuery``."""
     for name_match in _USAGE_QUERY_NAME_RE.finditer(text):
         start = max(0, name_match.start() - 500)
         end = min(len(text), name_match.end() + 500)
@@ -175,6 +175,36 @@ def _extract_usage_query_signature(text: str) -> str | None:
         if closest is not None and closest[0] <= 400:
             return closest[1]
     return None
+
+
+def _parse_personal_context_disabled(value: Any) -> bool | None:
+    """Return whether the account has Personal context disabled, or ``None``.
+
+    The account status profile section reports the toggle as
+    ``[title, enabled_help, disabled_help, icon_url, enabled, ...]``.
+    Accounts without the toggle omit the section.
+    """
+    if not isinstance(value, list) or len(value) <= 4:
+        return None
+    enabled = value[4]
+    return not enabled if isinstance(enabled, bool) else None
+
+
+def _parse_preference_bool(preferences: Any, field_number: int) -> bool:
+    """Read a 1-based boolean preference field from the preferences payload."""
+    if not isinstance(preferences, list) or not preferences:
+        return False
+    sparse = preferences[-1] if isinstance(preferences[-1], dict) else None
+    values = preferences[:-1] if sparse is not None else preferences
+    if sparse is not None:
+        for key in (str(field_number), field_number):
+            if key in sparse:
+                value = sparse[key]
+                return value if isinstance(value, bool) else False
+    if 1 <= field_number <= len(values):
+        value = values[field_number - 1]
+        return value if isinstance(value, bool) else False
+    return False
 
 
 def _cookie_domain(name: str) -> str:
@@ -227,6 +257,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
 
     __slots__ = [
         "_abuse_status",
+        "_auto_model_selection_enabled",
         "_base_psid",
         "_botguard",
         "_cache_key",
@@ -236,8 +267,10 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
         "_extra_quota",
         "_initializing",
         "_lock",
+        "_memory_options_enabled",
         "_model_registry",
         "_model_slugs",
+        "_personal_context_disabled",
         "_process_session",
         "_ps_lock",
         "_recent_chats",  # From ChatMixin
@@ -339,6 +372,9 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
         self._reqid: int = random.randint(10000, 99999)
         self._model_registry: dict[str, AvailableModel] = {}
         self._model_slugs: list[str] = []
+        self._personal_context_disabled: bool | None = None
+        self._memory_options_enabled = False
+        self._auto_model_selection_enabled = False
         self._process_session: ProcessSessionClient | None = None
         self._botguard: BotGuardProvider | None = None
         self._ps_lock = asyncio.Lock()
@@ -493,6 +529,9 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                     self.authuser = authuser
                 self._sessionid = str(uuid.uuid4()).upper()
                 self._reqid = random.randint(10000, 99999)
+                self._personal_context_disabled = None
+                self._memory_options_enabled = False
+                self._auto_model_selection_enabled = False
                 self._process_session = None
                 self._usage_query_signature = None
 
@@ -731,10 +770,9 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                 logger.debug(f"Failed to extract JSON from response: {e}")
 
     async def _init_rpc(self) -> None:
-        """Send initial RPC calls in the same order as the live web app."""
-        # The current web app requests preferences before user status, then
-        # sends the activity heartbeat, recent chats, feature quota and abuse
-        # state.
+        """Send the initial RPC calls used during client initialization."""
+        # Request preferences before user status, then send the activity
+        # heartbeat, recent chats, feature quota, and abuse state.
         await self._fetch_preferences()
         await self._fetch_user_status()
         await self._sync_activity()
@@ -760,6 +798,9 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
         for part_body in self._parse_rpc_results(response.text, GRPC.GET_USER_STATUS):
             status_code = get_nested_value(part_body, [14])
             self.account_status = AccountStatus.from_status_code(status_code)
+            self._personal_context_disabled = _parse_personal_context_disabled(
+                get_nested_value(part_body, [21])
+            )
 
             if self.account_status == AccountStatus.AVAILABLE:
                 if self.verbose:
@@ -936,7 +977,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                 logger.info(f"Extra quota check: Blocked={is_blocked}, UsageLevel={usage_level}")
 
     async def _resolve_usage_query_signature(self, *, refresh: bool = False) -> str:
-        """Resolve the persisted ``UsagePageQuery`` id from live /usage assets."""
+        """Resolve the persisted ``UsagePageQuery`` id from /usage assets."""
         if self._usage_query_signature and not refresh:
             return self._usage_query_signature
 
@@ -985,10 +1026,10 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
         return signature
 
     async def fetch_usage_info(self) -> dict[str, Any]:
-        """Fetch live usage limits from the current Gemini usage GraphQL endpoint.
+        """Fetch usage limits from the Gemini usage GraphQL endpoint.
 
-        This mirrors the request made by the live ``/usage`` page rather than
-        the removed batch-execute usage RPCs. The result is cached and also
+        This mirrors the request made by the ``/usage`` page rather than the
+        removed batch-execute usage RPCs. The result is cached and also
         available through :attr:`usage_info`.
         """
         self._check_account_status(raise_error=True)
@@ -1051,7 +1092,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                 continue
             raise APIError("Failed to fetch usage info. Unexpected response structure.")
 
-        # The live GraphQL response splits usage windows and credit balances into
+        # The GraphQL response splits usage windows and credit balances into
         # separate deferred getUsageInfo objects (credit data lives in the
         # if_extra_usage_enabled fragment). Merge every fragment instead of
         # selecting a single object.
@@ -1112,7 +1153,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
 
     async def _fetch_preferences(self) -> None:
         """Fetch user preferences and data context flags."""
-        await self._batch_execute(
+        response = await self._batch_execute(
             [
                 RPCData(
                     rpcid=GRPC.READ_USER_PREFERENCES,
@@ -1133,6 +1174,12 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                 )
             ]
         )
+        for part_body in self._parse_rpc_results(response.text, GRPC.READ_USER_PREFERENCES):
+            preferences = get_nested_value(part_body, [0])
+            if isinstance(preferences, list):
+                self._memory_options_enabled = _parse_preference_bool(preferences, 25)
+                self._auto_model_selection_enabled = _parse_preference_bool(preferences, 261)
+                break
 
     async def _sync_activity(self) -> None:
         """Sync user activity status and maintain session heartbeat."""
@@ -1229,7 +1276,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
         return next(iter(self._model_registry.values()), None)
 
     def _task_model(self) -> AvailableModel | None:
-        """Return the model the live web UI uses for Tasks (Hydrogen / fast)."""
+        """Return the model used for Tasks (Hydrogen / fast)."""
         for model in self._model_registry.values():
             if not model.is_available:
                 continue
@@ -1239,7 +1286,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
         return self._default_model()
 
     def _match_model_slug(self, model: AvailableModel) -> str:
-        """Match a discovered model to one of the web frontend's ``gemini-*`` slugs."""
+        """Match a discovered model to one of the web client's ``gemini-*`` slugs."""
         words = {
             *model.display_name.lower().replace("-", " ").split(),
             *model.model_name.lower().replace("-", " ").split(),
@@ -1305,7 +1352,14 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                 w3yyqf=self.w3yyqf,
                 process_session_base_url=self.process_session_base_url,
                 verbose=self.verbose,
+                personal_context_disabled=self._personal_context_disabled,
+                memory_options_enabled=self._memory_options_enabled,
+                auto_model_selection_enabled=self._auto_model_selection_enabled,
             )
+        else:
+            self._process_session.personal_context_disabled = self._personal_context_disabled
+            self._process_session.memory_options_enabled = self._memory_options_enabled
+            self._process_session.auto_model_selection_enabled = self._auto_model_selection_enabled
         return self._process_session
 
     _BOTGUARD_IDENTITY_COOKIES = (
@@ -1871,7 +1925,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                     output = chunk
                 elif chunk.task_progress:
                     # Trailing progress-only frame: keep the answer text but
-                    # attach the latest live task progress.
+                    # attach the latest task progress.
                     for candidate in output.candidates:
                         candidate.task_progress = chunk.task_progress
                     output.metadata = chunk.metadata or output.metadata
@@ -2173,7 +2227,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
     async def _enrich_usage_limit_error(
         self, exc: UsageLimitExceededError
     ) -> UsageLimitExceededError:
-        """Fill missing recovery time from the live /usage pools when possible."""
+        """Fill missing recovery time from the usage pools when possible."""
         try:
             usage = self._usage_info or await self.fetch_usage_info()
         except Exception:
@@ -2404,7 +2458,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
 
     @staticmethod
     def _image_gq_hash(response_id: str, ch: int, index: int) -> str:
-        """Reproduce the live frontend ``Gq`` fallback hash (16 hex chars)."""
+        """Reproduce the web frontend's fallback image suffix hash (16 hex chars)."""
         text = f"{response_id}_{ch}_{index}"
         h1 = 3735928559
         h2 = 1103547991
@@ -2428,7 +2482,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
         response_id: str = "",
         image_index: int = 0,
     ) -> list[Any]:
-        """Build the live per-image payload block shared by c8o8Fe and D3d6bb."""
+        """Build the per-image payload block shared by download and edit requests."""
         if not (isinstance(image_data, list) and image_data):
             return [
                 [None, None, None, [None, None, None, None, None, ""]],
@@ -2491,7 +2545,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
         image_data: Any = None,
         image_index: int = 0,
     ) -> str | None:
-        """Get the full size URL of an image using the live c8o8Fe payload."""
+        """Get the full-size URL of an image using the image-download payload."""
         try:
             block = self._image_action_block(
                 image_data,
@@ -2526,7 +2580,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
             return None
 
     async def edit_image(self, prompt: str, image: GeneratedImage, **kwargs) -> ModelOutput:
-        """Edit a previously generated image in its live conversation (D3d6bb)."""
+        """Edit a previously generated image in its conversation."""
         if not prompt:
             raise ValueError("Prompt cannot be empty.")
         if not image.cid or not image.rid:
@@ -2913,12 +2967,12 @@ class ChatSession:
         history_limit: int = 20,
         **kwargs,
     ) -> ModelOutput:
-        """Edit a user prompt and regenerate from it as the live web UI does.
+        """Edit a user prompt and regenerate from it.
 
         ``turn_index`` selects a user prompt in chronological order (0 = oldest
         fetched prompt) and resolves the preceding model turn's ``rid``/``rcid``
-        that the live edit context carries in ``conversation[3]``. Leave it
-        ``None`` to send empty parent ids (the live first-turn edit shape), or
+        that the edit context carries in ``conversation[3]``. Leave it
+        ``None`` to send empty parent ids (the first-turn edit shape), or
         pass ``rid``/``rcid`` explicitly.
         """
         if not self.cid:
@@ -3144,7 +3198,7 @@ class ChatSession:
         return await self.geminiclient.read_chat(self.cid, limit=limit)
 
     async def get_goal(self) -> TaskGoal | None:
-        """Fetch the live Tasks/Remy goal for this conversation."""
+        """Fetch the Tasks/Remy goal for this conversation."""
         if not self.cid:
             return None
         return await self.geminiclient.get_goal(self.cid)

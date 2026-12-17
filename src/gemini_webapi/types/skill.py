@@ -5,11 +5,10 @@ from pydantic import BaseModel
 
 
 class Skill(BaseModel):
-    """A Gemini managed skill (the replacement for deprecated Gems).
+    """A Gemini managed skill.
 
-    Fields mirror the managed-skill proto returned by
-    ``BardFrontendService.ListManagedSkills`` (``cCSu7``) and
-    ``GetManagedSkill`` (``pvBRnd``).
+    Skills replaced Gems. Fields mirror the managed-skill messages returned by
+    the list and get endpoints.
     """
 
     id: str

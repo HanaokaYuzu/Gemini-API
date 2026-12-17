@@ -175,8 +175,7 @@ class GeneratedImage(Image):
     rid: str = ""
     rcid: str = ""
     image_id: str = ""
-    # Raw generated-image entry from the live candidate payload; used to build
-    # the same full-size request body the web UI sends.
+    # Raw generated-image metadata used to build the full-size request body.
     raw_generation_data: Any = PydanticField(default=None, exclude=True, repr=False)
     raw_generation_index: int = PydanticField(default=0, exclude=True, repr=False)
 
@@ -251,7 +250,7 @@ class GeneratedImage(Image):
         return await super()._perform_save(req_client, path_obj, filename, verbose)
 
     async def edit(self, prompt: str, **kwargs) -> Any:
-        """Edit this generated image in the live conversation via the D3d6bb RPC."""
+        """Edit this generated image in the conversation."""
         if self.client_ref is None:
             raise ValueError("This generated image is not attached to a GeminiClient.")
         return await self.client_ref.edit_image(prompt, self, **kwargs)

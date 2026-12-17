@@ -1,12 +1,10 @@
-"""Wire mappings for live Gemini web media/tool options.
-
-All values below were captured from the current live web UI:
+"""Wire mappings for Gemini web media/tool options.
 
 * feature mode numbers go to conversation field 50;
 * image/video/music tool flags go to app-info and mode flags field 3;
 * selected companion features are sent as raw feature ids in conversation
   field 56;
-* normalized option messages live at conversation[1][10][7][1/2/3].
+* normalized option messages are nested under conversation[1][10][7].
 """
 
 from __future__ import annotations
@@ -42,7 +40,7 @@ _TOOL_MODE: dict[MediaTool, int] = {
     MediaTool.MUSIC: 21,
 }
 
-# Captured app-info / mode flag field 3 (one-byte enum) for the media tools.
+# App-info / mode flag values for the media tools.
 _TOOL_FLAG: dict[MediaTool, int] = {
     MediaTool.DEEP_RESEARCH: 1,
     MediaTool.CANVAS: 2,
@@ -121,7 +119,7 @@ _MUSIC_GENRE_FEATURE: dict[MusicGenre, int] = {
     MusicGenre.CINEMATIC: 36,
     MusicGenre.AMBIENT: 68,
 }
-# Genres from the older 13-entry group also normalize into xIe field 3.
+# Legacy genre ids normalized in field 3.
 _MUSIC_GENRE_FIELD3: dict[MusicGenre, int] = {
     MusicGenre.KPOP: 13,
     MusicGenre.CINEMATIC: 9,
@@ -130,7 +128,7 @@ _MUSIC_GENRE_FIELD3: dict[MusicGenre, int] = {
 
 @dataclass(slots=True)
 class ResolvedMediaSelection:
-    """A validated single tool selection plus its live wire fields."""
+    """A validated single tool selection plus its wire fields."""
 
     tool: MediaTool
     options: ImageOptions | VideoOptions | MusicOptions | None = None
@@ -168,7 +166,7 @@ def resolve_media_selection(
     video_options: VideoOptions | Mapping[str, Any] | None = None,
     music_options: MusicOptions | Mapping[str, Any] | None = None,
 ) -> ResolvedMediaSelection | None:
-    """Validate mutually exclusive tools/options and build live wire fields."""
+    """Validate mutually exclusive tools/options and build wire fields."""
     selected = resolve_media_tool(tool)
 
     image_opts = _coerce_options(image_options, ImageOptions, "image_options")
@@ -250,7 +248,7 @@ def resolve_media_selection(
 
 
 def extract_canvas_artifacts(candidate_data: Any) -> list[CanvasArtifact]:
-    """Extract live Canvas file artifacts from candidate rich-content field 57."""
+    """Extract Canvas file artifacts from candidate rich-content field 57."""
     raw = get_rich_content_field(candidate_data, Field.RESEARCH_PLAN_ALT)
     if not isinstance(raw, list) or not raw:
         return []

@@ -125,6 +125,9 @@ class ProcessSessionClient:
         w3yyqf: str | None = None,
         process_session_base_url: str | None = None,
         verbose: bool = False,
+        personal_context_disabled: bool | None = False,
+        memory_options_enabled: bool = True,
+        auto_model_selection_enabled: bool = True,
     ) -> None:
         self.client = client
         self.language = language
@@ -136,6 +139,9 @@ class ProcessSessionClient:
         self.w3yyqf = w3yyqf
         self.process_session_base_url = process_session_base_url
         self.verbose = verbose
+        self.personal_context_disabled = personal_context_disabled
+        self.memory_options_enabled = memory_options_enabled
+        self.auto_model_selection_enabled = auto_model_selection_enabled
         self.sid: str | None = None
         self.gsessionid: str | None = None
         self.session_uuid = ""
@@ -158,7 +164,7 @@ class ProcessSessionClient:
 
     @property
     def process_session_url(self) -> str:
-        """Live ``processSession`` URL built from the init-page base URL config."""
+        """``processSession`` URL built from the init-page base URL config."""
         if not self.process_session_base_url:
             raise APIError("processSession base URL is unavailable; initialize the client first.")
         return f"{self.process_session_base_url.rstrip('/')}{_PROCESS_SESSION_PATH}"
@@ -171,8 +177,8 @@ class ProcessSessionClient:
     def _authorization(self) -> str:
         sapisid = self._cookie("SAPISID")
         if not sapisid:
-            # Guest sessions have no SAPISID; the live web endpoint accepts
-            # them without an Authorization header.
+            # Guest sessions have no SAPISID; the endpoint accepts them without
+            # an Authorization header.
             return ""
 
         timestamp = int(time.time())
@@ -382,21 +388,23 @@ class ProcessSessionClient:
             23: {8: mode_flags},
             28: 1,
             31: bytes([4, 52, 27, 28, 48, 16, 19, 12, 41]),
-            42: {1: 1},
+            42: {1: 1 if self.memory_options_enabled else 2},
             50: media_selection.mode if media_selection else (40 if task_mode else 0),
             54: 0,
             60: request_id,
             62: b"",
-            68: 0,
             69: 1,
-            92: 1,
+            92: 1 if self.auto_model_selection_enabled else 0,
             97: 0,
             99: 1,
         }
+        if self.personal_context_disabled is not None:
+            # Temporary chats never disable personal context.
+            conversation[68] = 0 if temporary or not self.personal_context_disabled else 1
         if thinking_level is not None or model.thinking:
             conversation[81] = thinking_level_field(thinking_level)
         elif task_mode and cid and not edit:
-            # Live task follow-up turns carry the default low thinking level.
+            # Task follow-up turns use the default low thinking level.
             conversation[81] = thinking_level_field(None)
         if temporary:
             conversation[46] = 1
@@ -419,9 +427,9 @@ class ProcessSessionClient:
         conversation[4] = botguard_response or context_token
         conversation[5] = botguard_salt or secrets.token_hex(16)
         if edit:
-            # Live web edit-prompt context: the conversation id is carried in
-            # field 3 with empty metadata containers, turn index 18 is omitted,
-            # and field 73=2 marks the edit/branch request.
+            # Edit-prompt requests carry the conversation id in field 3 with
+            # empty metadata containers, omit turn index 18, and mark the
+            # branch request with field 73=2.
             if cid:
                 conversation[3] = {
                     1: cid,
@@ -510,9 +518,9 @@ class ProcessSessionClient:
         edit_parent_rcid: str = "",
         prompt_payload: bytes | None = None,
     ) -> None:
-        """Post the context frame first, matching the live web UI sequence.
+        """Post the context frame first, in the order the web UI uses.
 
-        When ``prompt_payload`` is supplied, the live frontend coalesces the
+        When ``prompt_payload`` is supplied, the web frontend coalesces the
         context and prompt frames into one ``count=2&ofs=0`` POST (used for
         edit-prompt, task creation, and prompt-in-meta media turns).
         """
@@ -664,7 +672,7 @@ class ProcessSessionClient:
                     yield event
                     if event.done:
                         done_seen = True
-                    # The live frontend waits for the trailing metadata frame
+                    # The web frontend waits for the trailing metadata frame
                     # after ``done`` (which carries the next conversation
                     # token) before sending its end frame, so its AID is the
                     # latest received frame id.
@@ -808,7 +816,7 @@ def _find_reset_time(node: Any) -> Any:
                 parsed = _parse_reset_time(node[key])
                 if parsed is not None:
                     return parsed
-        # Live details wrap the timestamp under the DailyLimitReachedErrorInfo
+        # Error details may wrap the timestamp under the DailyLimitReachedErrorInfo
         # extension key(s): bardErrorInfoExtension / [assistant...extension].
         for key, value in node.items():
             if isinstance(value, (dict, list)) or (
@@ -934,7 +942,7 @@ def _raise_if_error(frame: Any) -> None:
                     if parsed_reset is not None:
                         reset_time = parsed_reset
                 elif isinstance(detail, list):
-                    # JSON error detail shape used by live batchexecute:
+                    # JSON error detail shape used by batchexecute:
                     # ["type.googleapis.com/...BardErrorInfo", [code, null, msg]]
                     for nested in detail:
                         if isinstance(nested, list) and nested:
@@ -1129,7 +1137,7 @@ def _proto_text(value: Any) -> str:
 
 
 def _extract_task_progress(message: dict[int, Any]) -> list[dict[str, Any]]:
-    """Extract live processSession streaming task progress (root field 7)."""
+    """Extract processSession streaming task progress from root field 7."""
     progress = get_path(message, [2, 7, 1, 4, 4, 7])
     if not isinstance(progress, dict):
         return []

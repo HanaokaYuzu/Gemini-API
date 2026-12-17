@@ -1,4 +1,4 @@
-"""Tool and media-generation option models for the live Gemini web UI.
+"""Tool and media-generation option models for the Gemini web UI.
 
 The web frontend lets the user enable one tool at a time from the input
 companion menu:
@@ -24,7 +24,7 @@ from pydantic import BaseModel, ConfigDict, model_validator
 
 
 class MediaTool(StrEnum):
-    """One live input-companion tool."""
+    """One input-companion tool."""
 
     IMAGE = "image"
     VIDEO = "video"
@@ -35,7 +35,7 @@ class MediaTool(StrEnum):
 
 
 class ImageAspectRatio(StrEnum):
-    """Aspect ratios offered by the live image-creation companion."""
+    """Aspect ratios offered by the image-creation companion."""
 
     SQUARE = "1:1"
     PORTRAIT = "9:16"
@@ -45,35 +45,35 @@ class ImageAspectRatio(StrEnum):
 
 
 class ImageFormat(StrEnum):
-    """Output formats offered by the live image-creation companion."""
+    """Output formats offered by the image-creation companion."""
 
     IMAGE = "image"
     GIF = "gif"
 
 
 class VideoAspectRatio(StrEnum):
-    """Aspect ratios offered by the live video-creation companion."""
+    """Aspect ratios offered by the video-creation companion."""
 
     LANDSCAPE = "16:9"
     PORTRAIT = "9:16"
 
 
 class VideoFormat(StrEnum):
-    """Output formats offered by the live video-creation companion."""
+    """Output formats offered by the video-creation companion."""
 
     VIDEO = "video"
     GIF = "gif"
 
 
 class MusicDuration(StrEnum):
-    """Duration options offered by the live music companion."""
+    """Duration options offered by the music companion."""
 
     SHORT = "short"
     STANDARD = "standard"
 
 
 class MusicVocals(StrEnum):
-    """Vocal options offered by the live music companion."""
+    """Vocal options offered by the music companion."""
 
     CUSTOM = "custom"
     LYRICS = "lyrics"
@@ -81,7 +81,7 @@ class MusicVocals(StrEnum):
 
 
 class MusicGenre(StrEnum):
-    """Genres offered by the live music companion."""
+    """Genres offered by the music companion."""
 
     POP = "pop"
     HIP_HOP = "hip_hop"
@@ -115,7 +115,7 @@ def _single_choice(value: Any, field_name: str) -> Any:
 
 
 class _MediaOptions(BaseModel):
-    """Base model enforcing live single-select option semantics."""
+    """Base model enforcing single-select option semantics."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -130,7 +130,7 @@ class _MediaOptions(BaseModel):
 class ImageOptions(_MediaOptions):
     """Options for ``MediaTool.IMAGE``.
 
-    If omitted, the live frontend sends no option fields and the server uses
+    If omitted, the web client sends no option fields and the server uses
     its defaults: ``1:1`` aspect ratio and a normal image output.
     """
 
@@ -141,7 +141,7 @@ class ImageOptions(_MediaOptions):
 class VideoOptions(_MediaOptions):
     """Options for ``MediaTool.VIDEO``.
 
-    If omitted, the live frontend sends the default landscape ``16:9``
+    If omitted, the web client sends the default landscape ``16:9``
     aspect ratio and relies on the default ``video`` output format.
     """
 
@@ -152,7 +152,7 @@ class VideoOptions(_MediaOptions):
 class MusicOptions(_MediaOptions):
     """Options for ``MediaTool.MUSIC``.
 
-    If omitted, the live frontend sends no option fields (the server chooses
+    If omitted, the web client sends no option fields (the server chooses
     the defaults from the prompt; effectively custom duration/vocals/genre).
     """
 

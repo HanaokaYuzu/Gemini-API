@@ -1,15 +1,11 @@
-"""Thinking levels exposed by the current Gemini web frontend.
+"""Thinking levels exposed by the Gemini web frontend.
 
-The web UI replaced the old binary "extended thinking" switch with a
-three-level control. The values below are the protobuf enum values the live
-web client sends in request field 81:
+The web UI offers a three-level control. The values below are the protobuf
+enum values sent in request field 81:
 
 * ``low``    -> ``THINKING_LEVEL_STANDARD`` (1)
 * ``medium`` -> ``THINKING_LEVEL_MEDIUM`` (4)
 * ``high``   -> ``THINKING_LEVEL_EXTENDED`` (2)
-
-Captured from ``boq_gemini-web-uiserver_20261214.00_p0`` by selecting each
-level in the model picker and inspecting the ``processSession`` context frame.
 """
 
 from enum import StrEnum
@@ -23,8 +19,7 @@ class ThinkingLevel(StrEnum):
     HIGH = "high"
 
 
-# Request field 81 values, mapped from the three localized labels shown by
-# the UI for each thinking level during the capture.
+# Request field 81 values for each thinking level.
 _THINKING_LEVEL_FIELDS = {
     ThinkingLevel.LOW: 1,
     ThinkingLevel.MEDIUM: 4,

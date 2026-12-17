@@ -63,7 +63,7 @@ class InitSession(NamedTuple):
     push_id: `str | None`
         File upload push id.
     client: `curl_cffi.requests.AsyncSession`
-        The **live** session that succeeded, so the caller can reuse its TLS connection.
+        The session that succeeded, so the caller can reuse its TLS connection.
     cookie_source: `str`
         Name of the cookie group that produced this session - "Cache", "Base Cookies",
         "Browser (firefox)", "Guest". A session is accepted as soon as it yields an access
@@ -376,9 +376,9 @@ async def get_access_token(
     which are then used to complete the previous groups (without ever overwriting their
     values) and, as a last resort, to attempt a guest session.
 
-    Returns the **live** AsyncSession that succeeded so the caller can reuse the same TLS
-    connection for subsequent requests, along with the name of the cookie group it came
-    from.
+    Returns the underlying AsyncSession that succeeded so the caller can reuse the same
+    TLS connection for subsequent requests, along with the name of the cookie group it
+    came from.
 
     Parameters
     ----------
@@ -399,7 +399,7 @@ async def get_access_token(
     -------
     :class:`InitSession`
         Named tuple of the access token, build label, session id, language, file push id,
-        the live `AsyncSession`, and the name of the cookie group that produced it.
+        the `AsyncSession`, and the name of the cookie group that produced it.
 
     Raises
     ------

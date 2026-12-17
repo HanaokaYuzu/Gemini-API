@@ -254,7 +254,7 @@ class TestProcessSessionParsing(unittest.TestCase):
     def test_length_prefixed_json_frames_and_clean_text(self):
         parser = StreamingFrameParser()
         # Google counts the newline after the marker and the trailing newline
-        # in the frame length, as observed in live batchexecute responses.
+        # in the frame length.
         assert parser.feed(")]}'\n\n7\n[1,2]\n5\n[3]\n") == [1, 2, 3]
         parser.reset()
         assert parser.feed(")]}'\n\n7\n[1") == []
@@ -937,6 +937,47 @@ class TestProcessSessionPayloads(unittest.TestCase):
         assert conversation[80] == 1  # Hydrogen -> MODE_CATEGORY_FAST
         assert conversation[81] == 1  # low -> THINKING_LEVEL_STANDARD
 
+    def test_context_payload_reflects_personal_context_and_account_settings(self):
+        session = self._session()
+        model = AvailableModel(
+            model_id="cf41b0e0dd7d53e5",
+            model_name="gemini-hydrogen",
+            display_name="Hydrogen",
+            description="",
+            capacity=1,
+            model_number=6,
+            slug="gemini-hydrogen",
+        )
+
+        session.personal_context_disabled = False
+        enabled = parse_message(session._context_payload(model, None, False, "low"))
+        assert get_path(enabled, [1, 8, 5, 1])[68] == 0
+
+        session.personal_context_disabled = True
+        disabled = parse_message(session._context_payload(model, None, False, "low"))
+        assert get_path(disabled, [1, 8, 5, 1])[68] == 1
+
+        temporary = parse_message(session._context_payload(model, None, True, "low"))
+        assert get_path(temporary, [1, 8, 5, 1])[68] == 0
+
+        session.personal_context_disabled = None
+        unavailable = parse_message(session._context_payload(model, None, False, "low"))
+        assert 68 not in get_path(unavailable, [1, 8, 5, 1])
+
+        session.memory_options_enabled = False
+        session.auto_model_selection_enabled = False
+        settings_false = parse_message(session._context_payload(model, None, False, "low"))
+        conversation = get_path(settings_false, [1, 8, 5, 1])
+        assert get_path(conversation, [42]) == {1: 2}
+        assert conversation[92] == 0
+
+        session.memory_options_enabled = True
+        session.auto_model_selection_enabled = True
+        settings_true = parse_message(session._context_payload(model, None, False, "low"))
+        conversation = get_path(settings_true, [1, 8, 5, 1])
+        assert get_path(conversation, [42]) == {1: 1}
+        assert conversation[92] == 1
+
     def test_thinking_levels_map_to_request_field_81(self):
         session = self._session()
         model = AvailableModel(
@@ -1406,7 +1447,7 @@ class TestLivePayloadParity(unittest.TestCase):
         assert conv[80] == 1
         assert conv[84] == 1
         assert 81 not in conv
-        # Latest live task creation sends the prompt only in the prompt frame.
+        # Task creation sends the prompt only in the prompt frame.
         assert parse_message(conv[1])[1] == b""
 
         followup = parse_message(

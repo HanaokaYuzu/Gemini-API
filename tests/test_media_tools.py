@@ -1,4 +1,4 @@
-"""Offline tests for live media/tool option validation and payloads."""
+"""Offline tests for media/tool option validation and payloads."""
 
 import asyncio
 import inspect

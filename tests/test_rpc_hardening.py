@@ -1,9 +1,4 @@
-"""Offline tests for the November 2026 RPC and cookie hardening.
-
-These cover the protocol changes Google made around 2026-11-19 without touching the network:
-the account-status payload, the sign-in redirect, the heartbeat refusal, the init deadlock,
-the domain-accurate cookie jar, and the session cookies kept in the cache.
-"""
+"""Offline tests for the RPC, init, and cookie hardening."""
 
 import asyncio
 import json
@@ -11,6 +6,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from curl_cffi.requests import AsyncSession, Cookies, Response
@@ -106,6 +102,72 @@ class TestProtocolHardening(unittest.IsolatedAsyncioTestCase):
         payloads = batch.call_args.args[0]
         assert payloads[0].rpcid == GRPC.GET_USER_STATUS
         assert payloads[0].payload == "[1]"
+
+    async def test_fetch_user_status_reads_personal_context_setting(self):
+        def response_text(disabled: bool | None) -> str:
+            payload: list[Any] = [None] * 25
+            payload[14] = 1000
+            payload[15] = []
+            if disabled is not None:
+                payload[21] = [
+                    "Personal Intelligence",
+                    "Personalize chat if helpful",
+                    "Don't personalize this chat",
+                    "https://example.com/icon.svg",
+                    not disabled,
+                    True,
+                ]
+            return json.dumps([[None, GRPC.GET_USER_STATUS, json.dumps(payload)]])
+
+        for disabled, expected in ((False, False), (True, True), (None, None)):
+            client = GeminiClient()
+            with patch.object(
+                GeminiClient,
+                "_batch_execute",
+                AsyncMock(return_value=_response(text=response_text(disabled))),
+            ):
+                await client._fetch_user_status()
+            assert client._personal_context_disabled is expected
+
+            client.client = MagicMock(spec=AsyncSession)
+            session = client._ensure_process_session()
+            assert session.personal_context_disabled is expected
+
+    async def test_fetch_preferences_reads_memory_and_auto_model_selection_settings(self):
+        for memory_enabled, auto_selection_enabled in (
+            (True, True),
+            (False, False),
+            (True, False),
+        ):
+            preferences: list[Any] = [None] * 196
+            preferences[24] = memory_enabled
+            preferences[-1] = {"261": auto_selection_enabled}
+            response = _response(
+                text=json.dumps(
+                    [
+                        [
+                            None,
+                            GRPC.READ_USER_PREFERENCES,
+                            json.dumps([preferences]),
+                        ]
+                    ]
+                )
+            )
+            client = GeminiClient()
+            with patch.object(
+                GeminiClient,
+                "_batch_execute",
+                AsyncMock(return_value=response),
+            ):
+                await client._fetch_preferences()
+
+            assert client._memory_options_enabled is memory_enabled
+            assert client._auto_model_selection_enabled is auto_selection_enabled
+
+            client.client = MagicMock(spec=AsyncSession)
+            session = client._ensure_process_session()
+            assert session.memory_options_enabled is memory_enabled
+            assert session.auto_model_selection_enabled is auto_selection_enabled
 
     async def test_recent_chats_and_read_chat_use_live_payloads(self):
         client = GeminiClient()

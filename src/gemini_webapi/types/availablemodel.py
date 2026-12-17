@@ -12,10 +12,8 @@ _DISPLAY_VERSION_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Proto ``MODE_CATEGORY_*`` values observed in the live context frame:
-# Hydrogen -> 1, Neon -> 3, Carbon -> 8, adaptive Auto -> 6.
-# The live payload uses the same value as the model number, so that remains
-# the primary source and this map is only a fallback for manually built models.
+# Fallback mode-category values for manually built models. Values discovered
+# through RPC are derived from the model number and take precedence.
 _MODE_CATEGORIES = {
     "hydrogen": 1,
     "neon": 3,
@@ -118,9 +116,9 @@ class AvailableModel(BaseModel):
         """
         # Highest priority: override capacity_field = 13
         if 21 in tier_flags:
-            return 1, 13  # Not yet observed
+            return 1, 13
         if 22 in tier_flags:
-            return 2, 13  # Not yet observed
+            return 2, 13
 
         # Priority order: capacity_field = 12
         if 115 in capability_flags:

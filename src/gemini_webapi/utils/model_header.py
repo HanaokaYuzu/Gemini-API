@@ -6,9 +6,7 @@ The web app sends two representations of the same selector:
 * ``x-goog-ext-525001261-bin`` - the protobuf equivalent used by the
   ``processSession`` WebChannel.
 
-The field layout below was captured from
-``boq_gemini-web-uiserver_20261213.16_p0``. Keep the two builders together so a
-protocol change is applied once.
+Keep the two builders together so a protocol change is applied once.
 """
 
 from __future__ import annotations
@@ -29,21 +27,20 @@ MODEL_HEADER_73010990_BIN_KEY = "x-goog-ext-73010990-bin"
 MODEL_HEADER_525005358_KEY = "x-goog-ext-525005358-jspb"
 MODEL_HEADER_525005358_BIN_KEY = "x-goog-ext-525005358-bin"
 
-# The capability list the current Dec-2026 web build advertises. It is
-# deliberately separate from account capability flags: this is what the
-# client says it supports, not what the account may use.
+# Capability ids advertised by the web client. This is deliberately separate
+# from account capability flags: it describes what the client supports, not
+# what the account may use.
 CLIENT_CAPABILITIES = [4, 33, 22, 5, 6, 8, 16, 19, 20, 38, 41, 52]
 
-# The Nov-2026 build placed the model slug at index 24 (field 25). Keep it
-# configurable because the location moved once already.
+# Default model-slug index in the JSON header; configurable because it has
+# moved before.
 DEFAULT_SLUG_INDEX = 24
 DEFAULT_TRAILING_FLAGS = [1, None, None, None, 1]
 DEFAULT_MODEL_NUMBER = 6
 
-# The web frontend snapshots its active-time tracker into field 20.1 of the
-# binary model header and resets it after every header build. A headless
-# client has no page visibility/input tracker, so approximate the active
-# duration with monotonic time elapsed between header builds.
+# The model header carries a running active-time snapshot in field 20.1 and
+# resets it after every build. A headless client has no page visibility/input
+# tracker, so approximate active duration with monotonic time between builds.
 _last_time_usage_snapshot = time.monotonic()
 
 
@@ -94,7 +91,7 @@ def _b64(data: bytes) -> str:
 
 def build_model_header_json(ctx: ModelHeaderContext) -> str:
     """Return the sparse JSON array used by ``x-goog-ext-525001261-jspb``."""
-    # 29 slots covers the highest field observed (field 29 -> index 28).
+    # 29 slots cover header index 28, the highest index used.
     header: list[object] = [None] * 29
     header[0] = 1
     header[6] = ctx.language
@@ -134,10 +131,8 @@ def build_model_header_bin(ctx: ModelHeaderContext) -> str:
             5: {1: 3},
         },
         20: {
-            # Field 20 is the live frontend's ``timeUsageReport``:
-            # 1 = Duration of tracked active time since the previous header
-            #     snapshot, 2 = Timestamp of Date.now() (millisecond
-            #     precision), 3 = IANA timezone.
+            # Active-time snapshot: 1 = duration since the previous header,
+            # 2 = current timestamp (millisecond precision), 3 = IANA timezone.
             1: _duration_message(_time_usage_duration_ms()),
             2: _timestamp_message(now_ms),
             3: ctx.timezone,

@@ -1,14 +1,8 @@
-"""Skills API for the live Gemini web app.
+"""Skills API for the Gemini web app.
 
-Gemini deprecated Gems in favour of managed Skills. The live web app stores
-each skill as a ``SKILL.md`` archive uploaded to the agent-skills contribution
-endpoint, then registers/updates it through ``batchexecute``:
-
-* ``cCSu7`` ListManagedSkills
-* ``z11P6b`` ListRecommendedSkills
-* ``fqaGEc`` AddRecommendedSkill
-* ``SMuXte`` CreateOrUpdateSkill (create, update, enable/disable)
-* ``SL49ud`` DeleteManagedSkill
+Gemini replaced Gems with managed Skills. The web app stores each skill as a
+``SKILL.md`` archive uploaded to the agent-skills contribution endpoint, then
+registers or updates it through ``batchexecute``.
 
 Payloads are the JSPB JSON arrays the frontend sends through ``batchexecute``.
 """
@@ -51,7 +45,7 @@ def _as_list(value: Any) -> list[Any]:
 
 
 def _skill_slug(name: str) -> str:
-    """Normalize a skill name the way the live editor does."""
+    """Normalize a skill name the way the web editor does."""
     normalized = unicodedata.normalize("NFKD", name.strip().lower())
     normalized = normalized.replace("\u0111", "d")
     normalized = "".join(ch for ch in normalized if not unicodedata.combining(ch))
@@ -179,7 +173,7 @@ class SkillMixin:
         return self._skills
 
     async def fetch_skills(self, **kwargs) -> SkillJar:
-        """Fetch managed skills from the live web endpoint."""
+        """Fetch managed skills from the web endpoint."""
         self._check_account_status(raise_error=True)
         response = await self._batch_execute(
             [RPCData(rpcid=GRPC.LIST_MANAGED_SKILLS, payload="[]")],
@@ -195,7 +189,7 @@ class SkillMixin:
         return self._skills
 
     async def fetch_recommended_skills(self, **kwargs) -> list[Skill]:
-        """Fetch recommended skills shown by the live web UI."""
+        """Fetch recommended skills shown by the web UI."""
         self._check_account_status(raise_error=True)
         response = await self._batch_execute(
             [RPCData(rpcid=GRPC.LIST_RECOMMENDED_SKILLS, payload="[]")],
@@ -333,7 +327,7 @@ class SkillMixin:
         )
 
     async def get_skill(self, skill_id: str) -> Skill | None:
-        """Fetch a managed skill by id from the live list."""
+        """Fetch a managed skill by id."""
         self._check_account_status(raise_error=True)
         skills = await self.fetch_skills()
         return skills.get(id=skill_id)

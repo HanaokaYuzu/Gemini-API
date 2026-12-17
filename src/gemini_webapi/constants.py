@@ -11,7 +11,7 @@ class Field(IntEnum):
     A JSPB array addresses each field by position and collects sparse high-numbered fields
     into a dict in its final slot, keyed by the field number + 1 - so field 86 appears
     either at index 86 or under key "87". `utils.get_field` resolves both, so every read
-    goes through it by number rather than quoting a bundle key.
+    goes through it by number rather than raw container offsets.
 
     Numbering is per container. These are the fields of a candidate's rich content block
     `[12]`, except `CITATIONS`, which carries citation groups in every container that has
@@ -78,7 +78,7 @@ class GRPC(StrEnum):
     MARK_LAST_CONVERSATION_TURN = "kOWVAe"
     GENERATE_HEADLINE = "ukz1Fe"
 
-    # Skills methods (the live replacement for deprecated Gems)
+    # Skills methods
     LIST_MANAGED_SKILLS = "cCSu7"
     LIST_RECOMMENDED_SKILLS = "z11P6b"
     ADD_RECOMMENDED_SKILL = "fqaGEc"
@@ -91,7 +91,7 @@ class GRPC(StrEnum):
     GET_ALL_TASKS = "XPSWpd"
     GET_TASKS_IN_CONVERSATION = "qWymEb"
     GET_CANDIDATES = "PCck7e"
-    # Live Tasks / Remy goal & onboarding methods
+    # Tasks / Remy goal & onboarding methods
     GET_REMY_GOAL = "mXV10b"
     LIST_GOALS = "I4z33b"
     GET_GOAL_DETAILS = "C3Ol1d"
@@ -284,7 +284,7 @@ class ErrorCode(IntEnum):
     IP_TEMPORARILY_BLOCKED = 1060
 
 
-# Quota failures all use the same user-facing recovery path in the live web UI:
+# Quota failures all use the same user-facing recovery path:
 # the server returns a BardErrorInfo with a code and (usually) a next-reset
 # timestamp, and the frontend shows the daily-limit / quota dialog with the
 # reset time. Keep every quota code here so new ones are classified correctly.

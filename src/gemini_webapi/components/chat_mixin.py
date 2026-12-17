@@ -32,7 +32,7 @@ if TYPE_CHECKING:
 
 
 def _collect_image_metadata(node: Any) -> list[list[Any]]:
-    """Find live rich generated-image metadata entries in a turn wrapper."""
+    """Find rich generated-image metadata entries in a turn wrapper."""
     found: list[list[Any]] = []
     if not isinstance(node, list):
         return found
@@ -52,7 +52,7 @@ def _collect_image_metadata(node: Any) -> list[list[Any]]:
 
 
 def _enrich_generated_images(generated_images: list[Any], conv_turn: Any) -> None:
-    """Attach full live image metadata (description/token) from wrapper field 12."""
+    """Attach full image metadata (description/token) from wrapper field 12."""
     entries = _collect_image_metadata(get_nested_value(conv_turn, [3, 12]))
     if not entries:
         return
@@ -128,11 +128,10 @@ class ChatMixin:
         self._recent_chats: list[ChatInfo] | None = None
 
     async def _fetch_recent_chats(self, recent: int = 26) -> None:
-        """Fetch and parse recent chats using the live web payload.
+        """Fetch and parse recent chats.
 
-        The live sidebar derives its initial page size from the viewport height:
-        ``clamp(ceil(innerHeight / 36) + 5, 13, 60)``. 26 matches the current
-        desktop capture (innerHeight=729px -> ceil(729/36) + 5 = 26).
+        The default page size follows the sidebar formula for a typical desktop
+        viewport: ``clamp(ceil(innerHeight / 36) + 5, 13, 60)``.
         """
         if not self._check_account_status():
             return
@@ -218,9 +217,8 @@ class ChatMixin:
             [
                 RPCData(
                     rpcid=GRPC.LIST_CONVERSATION_TURNS,
-                    # Live hNvQHb payload: [cid, page_size, next_page_token,
-                    # request_source=1, H1c{1: is_dark_theme=false},
-                    # client_capabilities=[4,52,12], unused, feature_flag=1].
+                    # Turn-list payload: [chat_id, limit, next_page_token,
+                    # request_source, theme, capabilities, unused, feature_flag].
                     payload=msgspec.json.encode(
                         [cid, limit, None, 1, [0], [4, 52, 12], None, 1]
                     ).decode("utf-8"),
@@ -256,9 +254,8 @@ class ChatMixin:
                         )
                         doc_data = extract_deep_research_document(candidate_data)
                         # An accepted research turn reports status 1 with an empty
-                        # document: the task is running server-side, a normal state
-                        # rather than an interruption. The extracted document is the
-                        # test, not the raw `[30][0]` slot a YouTube card also fills.
+                        # document while the task runs server-side. The extracted
+                        # document distinguishes it from other card turns.
                         research_running = completion_status == 1 and doc_data is not None
 
                         if completion_status == 2:
@@ -272,9 +269,9 @@ class ChatMixin:
                                 "The report will attach to this turn once it completes."
                             )
                         elif completion_status == 1 or has_progress_signal:
-                            # Still generating / searching / thinking. Status 1 is the
-                            # live in-progress completion state even when the rich
-                            # content carries no progress field yet.
+                            # Still generating / searching / thinking. Status 1 is
+                            # in-progress even when rich content has no progress
+                            # field yet.
                             logger.debug(
                                 f"[read_chat] Gemini is still working on the response for {cid!r}. Continuing to wait..."
                             )
@@ -458,7 +455,7 @@ class ChatMixin:
         )
 
     async def get_goal(self, cid: str) -> TaskGoal | None:
-        """Fetch the live Tasks/Remy goal attached to a conversation (mXV10b)."""
+        """Fetch the Tasks/Remy goal attached to a conversation."""
         self._check_account_status(raise_error=True)
         response = await self._batch_execute(
             [
@@ -482,7 +479,7 @@ class ChatMixin:
         return None
 
     async def list_goals(self) -> list[TaskGoal]:
-        """List Remy goals returned by the live I4z33b RPC."""
+        """List Remy goals."""
         self._check_account_status(raise_error=True)
         response = await self._batch_execute([RPCData(rpcid=GRPC.LIST_GOALS, payload="[]")])
         goals: list[TaskGoal] = []
@@ -522,14 +519,14 @@ class ChatMixin:
         return goals
 
     async def list_remy_goals(self) -> list[TaskGoal]:
-        """List live Remy goals (GS7W1) for Tasks conversations."""
+        """List Remy goals for Tasks conversations."""
         self._check_account_status(raise_error=True)
         response = await self._batch_execute([RPCData(rpcid=GRPC.LIST_REMY_GOALS, payload="[]")])
         bodies = list(self._parse_rpc_results(response.text, GRPC.LIST_REMY_GOALS))
         return self._parse_remy_goal_list(bodies)
 
     async def search_remy_goals(self, query: str) -> list[TaskGoal]:
-        """Search live Remy goals by query string (cf1Ioc)."""
+        """Search Remy goals by query string."""
         self._check_account_status(raise_error=True)
         response = await self._batch_execute(
             [
@@ -543,7 +540,7 @@ class ChatMixin:
         return self._parse_remy_goal_list(bodies)
 
     async def get_goal_details(self, cid: str) -> Any:
-        """Fetch live goal details for a conversation (C3Ol1d)."""
+        """Fetch goal details for a conversation."""
         self._check_account_status(raise_error=True)
         response = await self._batch_execute(
             [
@@ -569,7 +566,7 @@ class ChatMixin:
         )
 
     async def list_remy_schedules(self) -> list[RemySchedule]:
-        """List live scheduled Tasks (Ey90Ac, /scheduled page)."""
+        """List scheduled Tasks."""
         self._check_account_status(raise_error=True)
         response = await self._batch_execute(
             [RPCData(rpcid=GRPC.LIST_REMY_SCHEDULES, payload="[]")],
@@ -616,7 +613,7 @@ class ChatMixin:
         timezone: str | None = None,
         status: int = 1,
     ) -> RemySchedule | None:
-        """Create a scheduled Task using the live mDJkAd shape."""
+        """Create a scheduled Task."""
         self._check_account_status(raise_error=True)
         schedule: list[Any] = [None] * 25
         schedule[0] = ""
@@ -646,7 +643,7 @@ class ChatMixin:
     async def update_remy_schedule(
         self, schedule: RemySchedule, **changes: Any
     ) -> RemySchedule | None:
-        """Update a scheduled Task (xrJXie); also used for pause/resume."""
+        """Update a scheduled Task; also used for pause/resume."""
         self._check_account_status(raise_error=True)
         payload = schedule.update_payload(**changes)
         response = await self._batch_execute(
@@ -665,15 +662,15 @@ class ChatMixin:
         return None
 
     async def pause_remy_schedule(self, schedule: RemySchedule) -> RemySchedule | None:
-        """Pause a scheduled Task (live status=2)."""
+        """Pause a scheduled Task."""
         return await self.update_remy_schedule(schedule, status=2, enabled=False)
 
     async def resume_remy_schedule(self, schedule: RemySchedule) -> RemySchedule | None:
-        """Resume a paused scheduled Task (live status=1)."""
+        """Resume a paused scheduled Task."""
         return await self.update_remy_schedule(schedule, status=1, enabled=True)
 
     async def delete_remy_schedule(self, schedule_id: str) -> None:
-        """Delete a scheduled Task (CK9lTc)."""
+        """Delete a scheduled Task."""
         self._check_account_status(raise_error=True)
         await self._batch_execute(
             [
