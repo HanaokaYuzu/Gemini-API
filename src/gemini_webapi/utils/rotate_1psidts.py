@@ -265,7 +265,7 @@ async def rotate_1psidts(
             )
         if response.status_code == 401:
             _remove_cache_file(path, verbose=verbose)
-            raise AuthError
+            raise AuthError(f"Cookie rotation failed with status {response.status_code}")
         response.raise_for_status()
 
         _save_cookies_unlocked(client.cookies, path, verbose=verbose)

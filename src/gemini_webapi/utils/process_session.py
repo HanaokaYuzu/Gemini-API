@@ -25,7 +25,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 import msgspec
-from curl_cffi.requests import AsyncSession
+from curl_cffi.requests import AsyncSession, Response
 
 from gemini_webapi.constants import QUOTA_ERROR_CODES, ErrorCode
 from gemini_webapi.exceptions import (
@@ -256,12 +256,7 @@ class ProcessSessionClient:
             },
             data={"count": "0"},
         )
-        if response.status_code != 200:
-            raise APIError(
-                f"processSession bind failed with status {response.status_code}",
-                status_code=response.status_code,
-                response=response,
-            )
+        _raise_for_status(response, "bind failed")
 
         self.sid = _extract_sid(response.text)
         self.gsessionid = response.headers.get("x-http-session-id")
@@ -308,12 +303,7 @@ class ProcessSessionClient:
             },
             data=data,
         )
-        if response.status_code != 200:
-            raise APIError(
-                f"processSession frame {offset} failed with status {response.status_code}",
-                status_code=response.status_code,
-                response=response,
-            )
+        _raise_for_status(response, f"frame {offset} failed")
         if self.verbose:
             logger.debug(
                 f"processSession frame {offset} ack: {response.text[:200]!r} "
@@ -602,12 +592,7 @@ class ProcessSessionClient:
         """Open the long-poll response, send the prompt, then yield decoded events."""
         stream_context = await self.open_stream()
         async with stream_context as response:
-            if response.status_code != 200:
-                raise APIError(
-                    f"processSession stream failed with status {response.status_code}",
-                    status_code=response.status_code,
-                    response=response,
-                )
+            _raise_for_status(response, "stream failed")
             if prompt_payload is not None:
                 await self._post_frame(offset=1, aid=self._last_aid, payload=prompt_payload)
 
@@ -686,6 +671,8 @@ class ProcessSessionClient:
                     if done_seen and event.conversation_token and not self._end_sent:
                         try:
                             await self.send_end()
+                        except AuthError:
+                            raise
                         except Exception as exc:
                             if self.verbose:
                                 logger.debug(f"processSession end frame failed: {exc}")
@@ -698,10 +685,13 @@ class ProcessSessionClient:
         """
         try:
             await self.send_end()
+        except AuthError:
+            raise
         except Exception as exc:
             if self.verbose:
                 logger.debug(f"processSession end frame failed: {exc}")
-        await self.close()
+        finally:
+            await self.close()
 
 
 def _attachment_message(attachment: dict[str, str]) -> dict[int, Any]:
@@ -788,7 +778,7 @@ def _parse_reset_time(value: Any) -> Any:
         text = value.strip()
         if not text:
             return None
-        iso = text[:-1] + "+00:00" if text.endswith("Z") else text
+        iso = f"{text[:-1]}+00:00" if text.endswith("Z") else text
         try:
             parsed = datetime.fromisoformat(iso)
             return parsed.astimezone(UTC) if parsed.tzinfo else parsed.replace(tzinfo=UTC)
@@ -847,9 +837,7 @@ def _normalize_error_code(code: Any) -> int | str | None:
             return None
         if text in _ERROR_CODE_BY_NAME:
             return _ERROR_CODE_BY_NAME[text]
-        if text.isdigit():
-            return int(text)
-        return text
+        return int(text) if text.isdigit() else text
     return None
 
 
@@ -870,6 +858,21 @@ def _is_quota_error(code: Any, message: str) -> bool:
             "limit reached",
             "quota limit",
         )
+    )
+
+
+def _raise_for_status(response: Response, action: str) -> None:
+    """Translate a non-200 processSession HTTP response into a typed error."""
+    if response.status_code == 200:
+        return
+    if response.status_code == 401:
+        raise AuthError(
+            f"processSession authentication failed: {action} (status {response.status_code})"
+        )
+    raise APIError(
+        f"processSession {action} with status {response.status_code}",
+        status_code=response.status_code,
+        response=response,
     )
 
 
@@ -950,7 +953,8 @@ def _raise_if_error(frame: Any) -> None:
             if isinstance(value, str) and value.strip() and not detail_message:
                 detail_message = value.strip()
         text = detail_message or message or reason or "processSession request failed"
-        if code in (401, 403) or reason == "CREDENTIALS_MISSING":
+        normalized_code = _normalize_error_code(code)
+        if normalized_code == 401:
             raise AuthError(f"processSession authentication failed: {text}")
         _raise_generation_error(code, text, reset_time=reset_time, code_name=code_name)
         raise APIError(f"processSession failed ({code}): {text}")

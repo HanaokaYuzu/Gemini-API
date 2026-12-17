@@ -24,7 +24,7 @@ from urllib.parse import urljoin, urlsplit
 import msgspec
 
 from gemini_webapi.constants import GRPC, Endpoint, Headers
-from gemini_webapi.exceptions import APIError
+from gemini_webapi.exceptions import APIError, AuthError
 from gemini_webapi.types import RPCData, Skill, SkillJar
 from gemini_webapi.utils import extract_json_from_response, get_nested_value
 
@@ -163,6 +163,8 @@ class SkillMixin:
 
         def _check_account_status(self, raise_error: bool = False) -> bool: ...
 
+        def _mark_unauthenticated(self) -> None: ...
+
         def _parse_rpc_results(self, response_text: str, target_id: str) -> Any: ...
 
     def __init__(self, *args, **kwargs):
@@ -249,6 +251,11 @@ class SkillMixin:
             data=f"File name: {filename}",
         )
         if start.status_code != 200:
+            if start.status_code == 401:
+                self._mark_unauthenticated()
+                raise AuthError(
+                    f"Skill upload authentication failed with status {start.status_code}"
+                )
             raise APIError(
                 f"Skill upload start failed with status {start.status_code}",
                 status_code=start.status_code,
@@ -271,6 +278,11 @@ class SkillMixin:
             data=archive,
         )
         if finalize.status_code != 200:
+            if finalize.status_code == 401:
+                self._mark_unauthenticated()
+                raise AuthError(
+                    f"Skill archive upload authentication failed with status {finalize.status_code}"
+                )
             raise APIError(
                 f"Skill archive upload failed with status {finalize.status_code}",
                 status_code=finalize.status_code,

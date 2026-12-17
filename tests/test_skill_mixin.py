@@ -9,8 +9,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from curl_cffi.requests import Response
 
 from gemini_webapi import GeminiClient
-from gemini_webapi.constants import GRPC
-from gemini_webapi.exceptions import APIError
+from gemini_webapi.constants import GRPC, AccountStatus
+from gemini_webapi.exceptions import APIError, AuthError
 from gemini_webapi.types import Skill, SkillJar
 
 
@@ -168,3 +168,39 @@ class TestSkillMixin(unittest.IsolatedAsyncioTestCase):
 
         assert raised is not None
         assert session.post.await_count == 1
+
+    async def test_skill_upload_auth_status_marks_unauthenticated(self):
+        start_response = MagicMock(spec=Response)
+        start_response.status_code = 401
+        client = GeminiClient()
+        session = MagicMock()
+        session.post = AsyncMock(return_value=start_response)
+        client.client = session
+        raised: AuthError | None = None
+        try:
+            await client._upload_skill_archive("my-skill.zip", b"PK")
+        except AuthError as exc:
+            raised = exc
+        assert raised is not None
+        assert "401" in str(raised)
+        assert client.account_status == AccountStatus.UNAUTHENTICATED
+
+        start_response = MagicMock(spec=Response)
+        start_response.status_code = 200
+        start_response.headers = {
+            "x-goog-upload-url": "https://contribution.usercontent.google.com/upload/next"
+        }
+        finalize_response = MagicMock(spec=Response)
+        finalize_response.status_code = 403
+        client = GeminiClient()
+        session = MagicMock()
+        session.post = AsyncMock(side_effect=[start_response, finalize_response])
+        client.client = session
+        raised_api: APIError | None = None
+        try:
+            await client._upload_skill_archive("my-skill.zip", b"PK")
+        except APIError as exc:
+            raised_api = exc
+        assert raised_api is not None
+        assert raised_api.status_code == 403
+        assert client.account_status == AccountStatus.AVAILABLE

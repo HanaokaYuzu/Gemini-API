@@ -8,11 +8,16 @@ import unittest
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
-from curl_cffi.requests import AsyncSession, Cookies
+from curl_cffi.requests import AsyncSession, Cookies, Response
 
 from gemini_webapi.client import GeminiClient
-from gemini_webapi.constants import Endpoint
-from gemini_webapi.exceptions import APIError, TemporarilyBlockedError, UsageLimitExceededError
+from gemini_webapi.constants import AccountStatus, Endpoint
+from gemini_webapi.exceptions import (
+    APIError,
+    AuthError,
+    TemporarilyBlockedError,
+    UsageLimitExceededError,
+)
 from gemini_webapi.types.availablemodel import AvailableModel
 from gemini_webapi.types.thinking import ThinkingLevel, thinking_level_field
 from gemini_webapi.utils.media_tools import resolve_media_selection
@@ -31,6 +36,7 @@ from gemini_webapi.utils.process_session import (
     _extract_sid,
     _extract_task_progress,
     _parse_reset_time,
+    _raise_for_status,
     _raise_if_error,
 )
 from gemini_webapi.utils.protobuf import encode_message, get_path, get_string, parse_message
@@ -583,6 +589,79 @@ class TestLiveUsageInfo(unittest.IsolatedAsyncioTestCase):
         assert usage["pools"][1]["remaining_credits"] == "2222"
         assert client.usage_info == usage
 
+    async def test_fetch_usage_info_auth_status_marks_unauthenticated(self):
+        for status_code in (401,):
+            client = GeminiClient()
+
+            async def fake_get(url: str, *, status: int = status_code, **kwargs: Any) -> MagicMock:
+                if url == Endpoint.USAGE_PAGE:
+                    return _usage_response(status, "denied")
+                raise AssertionError(f"unexpected URL: {url}")
+
+            session = MagicMock(spec=AsyncSession)
+            session.get = AsyncMock(side_effect=fake_get)
+            client.client = session
+            raised: AuthError | None = None
+            try:
+                await client.fetch_usage_info()
+            except AuthError as exc:
+                raised = exc
+
+            assert raised is not None
+            assert str(status_code) in str(raised)
+            assert client.account_status == AccountStatus.UNAUTHENTICATED
+
+    async def test_fetch_usage_info_graphql_auth_status_marks_unauthenticated(self):
+        for status_code in (401,):
+            client = GeminiClient()
+            graphql_calls = 0
+
+            async def fake_get(url: str, *, status: int = status_code, **kwargs: Any) -> MagicMock:
+                nonlocal graphql_calls
+                if url == Endpoint.USAGE_PAGE:
+                    return _usage_response(200, _USAGE_TEST_PAGE_HTML)
+                if url == _USAGE_TEST_JS_URL:
+                    return _usage_response(200, _USAGE_TEST_BUNDLE)
+                if url == Endpoint.GRAPHQL_USAGE:
+                    graphql_calls += 1
+                    return _usage_response(status, "denied")
+                raise AssertionError(f"unexpected URL: {url}")
+
+            session = MagicMock(spec=AsyncSession)
+            session.get = AsyncMock(side_effect=fake_get)
+            client.client = session
+            raised: AuthError | None = None
+            try:
+                await client.fetch_usage_info()
+            except AuthError as exc:
+                raised = exc
+
+            assert raised is not None
+            assert str(status_code) in str(raised)
+            assert graphql_calls == 1
+            assert client.account_status == AccountStatus.UNAUTHENTICATED
+
+    async def test_fetch_usage_info_forbidden_does_not_mark_unauthenticated(self):
+        client = GeminiClient()
+
+        async def fake_get(url: str, **kwargs: Any) -> MagicMock:
+            if url == Endpoint.USAGE_PAGE:
+                return _usage_response(403, "forbidden")
+            raise AssertionError(f"unexpected URL: {url}")
+
+        session = MagicMock(spec=AsyncSession)
+        session.get = AsyncMock(side_effect=fake_get)
+        client.client = session
+        raised: APIError | None = None
+        try:
+            await client.fetch_usage_info()
+        except APIError as exc:
+            raised = exc
+
+        assert raised is not None
+        assert raised.status_code == 403
+        assert client.account_status == AccountStatus.AVAILABLE
+
     async def test_fetch_usage_info_ignores_untrusted_asset_urls(self):
         client = GeminiClient()
 
@@ -691,6 +770,38 @@ class TestProcessSessionAuth(unittest.TestCase):
 
         assert session._authorization() == ""
 
+    def test_http_auth_status_codes_raise_auth_error(self):
+        for status_code in (401,):
+            response = MagicMock(spec=Response)
+            response.status_code = status_code
+            raised: AuthError | None = None
+            try:
+                _raise_for_status(response, "stream failed")
+            except AuthError as exc:
+                raised = exc
+            assert raised is not None
+            assert "authentication failed" in str(raised)
+            assert str(status_code) in str(raised)
+
+    def test_non_auth_http_failures_remain_api_error(self):
+        for status_code in (403, 500):
+            response = MagicMock(spec=Response)
+            response.status_code = status_code
+            raised: APIError | None = None
+            try:
+                _raise_for_status(response, "stream failed")
+            except APIError as exc:
+                raised = exc
+            assert raised is not None
+            assert raised.status_code == status_code
+            assert raised.response is response
+            assert f"processSession stream failed with status {status_code}" in str(raised)
+
+    def test_http_200_is_not_an_error(self):
+        response = MagicMock(spec=Response)
+        response.status_code = 200
+        _raise_for_status(response, "stream failed")
+
 
 class _FakeStreamResponse:
     status_code = 200
@@ -755,6 +866,32 @@ class TestProcessSessionStreamTimeouts(unittest.IsolatedAsyncioTestCase):
         assert raised is not None
         assert raised.retryable is True
         assert "timed out" in str(raised)
+
+    async def test_end_frame_auth_error_is_not_swallowed(self):
+        client = MagicMock(spec=AsyncSession)
+        client.cookies = Cookies()
+        response = MagicMock()
+        response.status_code = 401
+        client.post = AsyncMock(return_value=response)
+        session = ProcessSessionClient(
+            client,
+            language="en",
+            build_label="build",
+            server_token="server-token",
+            api_key="api-key",
+            process_session_base_url="https://geminiweb-pa.clients6.google.com",
+        )
+        session.sid = "SID"
+        session.gsessionid = "gsession"
+        session._closed = False
+
+        raised: AuthError | None = None
+        try:
+            await session._finish_stream()
+        except AuthError as exc:
+            raised = exc
+        assert raised is not None
+        assert session._closed is True
 
 
 class TestProcessSessionPayloads(unittest.TestCase):
@@ -1376,6 +1513,40 @@ class TestUsageLimitErrors(unittest.TestCase):
             pass
         else:
             raise AssertionError("expected TemporarilyBlockedError")
+
+    def test_auth_error_frames_raise_auth_error(self):
+        frames = (
+            {"error": {"code": 401, "message": "Unauthorized"}},
+            {"error": {"code": "401", "message": "Unauthorized"}},
+        )
+        for frame in frames:
+            raised: AuthError | None = None
+            try:
+                _raise_if_error(frame)
+            except AuthError as exc:
+                raised = exc
+            assert raised is not None
+            assert "authentication failed" in str(raised)
+
+    def test_forbidden_error_frame_is_not_auth_error(self):
+        frames = (
+            {"error": {"code": 403, "message": "Forbidden"}},
+            {
+                "error": {
+                    "message": "Credentials missing",
+                    "details": [{"reason": "CREDENTIALS_MISSING"}],
+                }
+            },
+        )
+        for frame in frames:
+            raised: APIError | None = None
+            try:
+                _raise_if_error(frame)
+            except AuthError:
+                raise AssertionError(f"unexpected AuthError for {frame}") from None
+            except APIError as exc:
+                raised = exc
+            assert raised is not None
 
     def test_reset_time_parsing_handles_iso_json_and_epoch(self):
         assert _parse_reset_time("2026-12-17T06:35:48Z").year == 2026

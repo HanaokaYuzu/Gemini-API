@@ -524,7 +524,9 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                     self.activity_task = asyncio.create_task(self.start_activity_watchdog())
 
                 logger.success("Gemini client initialized successfully.")
-            except Exception:
+            except Exception as exc:
+                if isinstance(exc, AuthError):
+                    self._mark_unauthenticated()
                 self._running = False
                 await self.close()
                 raise
@@ -688,6 +690,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
             except asyncio.CancelledError:
                 raise
             except AuthError:
+                self._mark_unauthenticated()
                 logger.warning(
                     "AuthError: Failed to refresh cookies. "
                     "The current cookies may have been invalidated by the server. "
@@ -939,6 +942,12 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
 
         page = await self._live_client.get(Endpoint.USAGE_PAGE)
         if page.status_code != 200:
+            if page.status_code == 401:
+                self._mark_unauthenticated()
+                raise AuthError(
+                    f"Failed to resolve usage query signature. "
+                    f"GET /usage returned status: {page.status_code}"
+                )
             raise APIError(
                 f"Failed to resolve usage query signature. "
                 f"GET /usage returned status: {page.status_code}",
@@ -1017,6 +1026,9 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                 headers=headers,
             )
             if response.status_code != 200:
+                if response.status_code == 401:
+                    self._mark_unauthenticated()
+                    raise AuthError(f"Failed to fetch usage info. Status: {response.status_code}")
                 if attempt == 0:
                     await self._resolve_usage_query_signature(refresh=True)
                     continue
@@ -1668,6 +1680,15 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
             )
         return attachments or None
 
+    def _mark_unauthenticated(self) -> None:
+        """Record that Google rejected this client's credentials."""
+        if self.account_status == AccountStatus.UNAUTHENTICATED:
+            return
+        self.account_status = AccountStatus.UNAUTHENTICATED
+        logger.warning(
+            f"Account status: {self.account_status.name} - {self.account_status.description}"
+        )
+
     def _check_account_status(self, raise_error: bool = False) -> bool:
         """Check if the account is available for higher-level operations.
 
@@ -1790,19 +1811,23 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
 
         file_data = None
         if files:
-            await self._sync_activity()
+            try:
+                await self._sync_activity()
 
-            uploaded_urls = await asyncio.gather(
-                *(
-                    upload_file(
-                        file,
-                        client=self._live_client,
-                        push_id=self.push_id,
-                        verbose=self.verbose,
+                uploaded_urls = await asyncio.gather(
+                    *(
+                        upload_file(
+                            file,
+                            client=self._live_client,
+                            push_id=self.push_id,
+                            verbose=self.verbose,
+                        )
+                        for file in files
                     )
-                    for file in files
                 )
-            )
+            except AuthError:
+                self._mark_unauthenticated()
+                raise
             file_data = [
                 [[url], parse_file_name(file)]
                 for url, file in zip(uploaded_urls, files, strict=True)
@@ -1980,19 +2005,23 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
 
         file_data = None
         if files:
-            await self._sync_activity()
+            try:
+                await self._sync_activity()
 
-            uploaded_urls = await asyncio.gather(
-                *(
-                    upload_file(
-                        file,
-                        client=self._live_client,
-                        push_id=self.push_id,
-                        verbose=self.verbose,
+                uploaded_urls = await asyncio.gather(
+                    *(
+                        upload_file(
+                            file,
+                            client=self._live_client,
+                            push_id=self.push_id,
+                            verbose=self.verbose,
+                        )
+                        for file in files
                     )
-                    for file in files
                 )
-            )
+            except AuthError:
+                self._mark_unauthenticated()
+                raise
             file_data = [
                 [[url], parse_file_name(file)]
                 for url, file in zip(uploaded_urls, files, strict=True)
@@ -2129,7 +2158,9 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
             if enriched is not exc:
                 raise enriched from exc
             raise
-        except (APIError, AuthError, GeminiError):
+        except (APIError, AuthError, GeminiError) as exc:
+            if isinstance(exc, AuthError):
+                self._mark_unauthenticated()
             if not yielded and chat and chat_backup:
                 chat.metadata = chat_backup["metadata"]
                 chat.cid = chat_backup["cid"]
@@ -2666,6 +2697,13 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
             close_on_error = False
 
         if response.status_code != 200:
+            if response.status_code == 401:
+                self._mark_unauthenticated()
+                if close_on_error:
+                    await self.close()
+                raise AuthError(
+                    f"Batch execution authentication failed with status code {response.status_code}"
+                )
             if close_on_error:
                 await self.close()
             raise APIError(

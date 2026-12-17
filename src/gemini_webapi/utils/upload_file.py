@@ -8,6 +8,7 @@ from curl_cffi.requests import AsyncSession
 from pydantic import ConfigDict, validate_call
 
 from gemini_webapi.constants import Endpoint, Headers, format_http_version
+from gemini_webapi.exceptions import AuthError
 
 from .logger import logger
 
@@ -93,8 +94,10 @@ async def upload_file(
 
     Raises
     ------
+    `gemini_webapi.AuthError`
+        If the upload was rejected as unauthenticated (HTTP 401).
     `curl_cffi.requests.exceptions.HTTPError`
-        If the upload request failed.
+        If the upload request failed with another status code.
 
     """
     if isinstance(file, (str, Path)):
@@ -143,6 +146,8 @@ async def upload_file(
             logger.debug(
                 f"HTTP Request: POST {Endpoint.UPLOAD} [{response.status_code}] (HTTP/{format_http_version(response.http_version)})"
             )
+        if response.status_code == 401:
+            raise AuthError(f"File upload authentication failed with status {response.status_code}")
         response.raise_for_status()
         return response.text
     finally:

@@ -14,6 +14,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from curl_cffi.requests import AsyncSession, Cookies, Response
+from curl_cffi.requests.exceptions import HTTPError
 
 from gemini_webapi import GeminiClient
 from gemini_webapi.constants import (
@@ -23,8 +24,8 @@ from gemini_webapi.constants import (
     AccountStatus,
     Endpoint,
 )
-from gemini_webapi.exceptions import APIError
-from gemini_webapi.types import ChatInfo
+from gemini_webapi.exceptions import APIError, AuthError
+from gemini_webapi.types import AvailableModel, ChatInfo, RPCData
 from gemini_webapi.utils.botguard import (
     BotGuardProvider,
     _normalize_node_path,
@@ -45,7 +46,11 @@ from gemini_webapi.utils.rotate_1psidts import (
     rotate_1psidts,
     save_cookies,
 )
-from gemini_webapi.utils.upload_file import _sanitize_filename, _sniff_extension
+from gemini_webapi.utils.upload_file import (
+    _sanitize_filename,
+    _sniff_extension,
+    upload_file,
+)
 
 
 def _response(url: str = "https://gemini.google.com/app", text: str = "") -> MagicMock:
@@ -353,6 +358,182 @@ class TestProtocolHardening(unittest.IsolatedAsyncioTestCase):
 
         assert client.account_status == AccountStatus.UNAUTHENTICATED
 
+    async def test_generate_content_auth_error_marks_unauthenticated(self):
+        client = GeminiClient()
+        client._running = True
+        client._model_registry["gemini-pro"] = AvailableModel(
+            model_id="model-1",
+            model_name="gemini-pro",
+            display_name="Gemini Pro",
+            description="",
+            capacity=1,
+            model_number=3,
+        )
+
+        async def refused(*args, **kwargs):
+            for _ in ():
+                yield
+            raise AuthError("processSession authentication failed: denied")
+
+        with (
+            patch.object(GeminiClient, "_sync_activity", AsyncMock()),
+            patch.object(GeminiClient, "_generate_process_session", refused),
+        ):
+            try:
+                await client.generate_content("hi")
+            except AuthError:
+                pass
+            else:
+                self.fail("generate_content did not raise AuthError")
+
+        assert client.account_status == AccountStatus.UNAUTHENTICATED
+
+    async def test_generate_content_stream_auth_error_marks_unauthenticated(self):
+        client = GeminiClient()
+        client._running = True
+        client._model_registry["gemini-pro"] = AvailableModel(
+            model_id="model-1",
+            model_name="gemini-pro",
+            display_name="Gemini Pro",
+            description="",
+            capacity=1,
+            model_number=3,
+        )
+
+        async def refused(*args, **kwargs):
+            for _ in ():
+                yield
+            raise AuthError("processSession authentication failed: denied")
+
+        with (
+            patch.object(GeminiClient, "_sync_activity", AsyncMock()),
+            patch.object(GeminiClient, "_generate_process_session", refused),
+        ):
+            try:
+                async for _chunk in client.generate_content_stream("hi"):
+                    pass
+            except AuthError:
+                pass
+            else:
+                self.fail("generate_content_stream did not raise AuthError")
+
+        assert client.account_status == AccountStatus.UNAUTHENTICATED
+
+    async def test_auto_refresh_auth_error_marks_unauthenticated(self):
+        client = GeminiClient()
+        client._running = True
+        client.client = MagicMock(spec=AsyncSession)
+        with (
+            patch("gemini_webapi.client.asyncio.sleep", AsyncMock()),
+            patch(
+                "gemini_webapi.client.rotate_1psidts",
+                AsyncMock(side_effect=AuthError("rejected")),
+            ),
+        ):
+            await client.start_auto_refresh()
+
+        assert client.account_status == AccountStatus.UNAUTHENTICATED
+
+    async def test_batch_execute_auth_status_marks_unauthenticated(self):
+        for status_code in (401,):
+            client = GeminiClient()
+            client._running = True
+            response = _response()
+            response.status_code = status_code
+            session = MagicMock(spec=AsyncSession)
+            session.post = AsyncMock(return_value=response)
+            client.client = session
+            raised: AuthError | None = None
+            with patch.object(GeminiClient, "close", AsyncMock()) as close:
+                try:
+                    await client._batch_execute(
+                        [RPCData(rpcid=GRPC.GET_USER_STATUS, payload="[1]")]
+                    )
+                except AuthError as exc:
+                    raised = exc
+
+            assert raised is not None
+            assert str(status_code) in str(raised)
+            assert client.account_status == AccountStatus.UNAUTHENTICATED
+            close.assert_awaited_once()
+
+    async def test_batch_execute_forbidden_status_is_not_auth_error(self):
+        client = GeminiClient()
+        client._running = True
+        response = _response()
+        response.status_code = 403
+        session = MagicMock(spec=AsyncSession)
+        session.post = AsyncMock(return_value=response)
+        client.client = session
+        raised: APIError | None = None
+        with patch.object(GeminiClient, "close", AsyncMock()):
+            try:
+                await client._batch_execute([RPCData(rpcid=GRPC.GET_USER_STATUS, payload="[1]")])
+            except APIError as exc:
+                raised = exc
+
+        assert raised is not None
+        assert raised.status_code == 403
+        assert client.account_status == AccountStatus.AVAILABLE
+
+    async def test_batch_execute_non_auth_status_remains_api_error(self):
+        client = GeminiClient()
+        client._running = True
+        response = _response()
+        response.status_code = 400
+        session = MagicMock(spec=AsyncSession)
+        session.post = AsyncMock(return_value=response)
+        client.client = session
+        raised: APIError | None = None
+        with patch.object(GeminiClient, "close", AsyncMock()):
+            try:
+                await client._batch_execute([RPCData(rpcid=GRPC.GET_USER_STATUS, payload="[1]")])
+            except APIError as exc:
+                raised = exc
+
+        assert raised is not None
+        assert raised.status_code == 400
+        assert client.account_status == AccountStatus.AVAILABLE
+
+    async def test_upload_auth_error_marks_generate_content_unauthenticated(self):
+        client = GeminiClient()
+        client.client = MagicMock(spec=AsyncSession)
+        with (
+            patch.object(GeminiClient, "_sync_activity", AsyncMock()),
+            patch(
+                "gemini_webapi.client.upload_file",
+                AsyncMock(side_effect=AuthError("upload denied")),
+            ),
+        ):
+            try:
+                await client.generate_content("hi", files=[b"data"])
+            except AuthError:
+                pass
+            else:
+                self.fail("generate_content did not raise AuthError")
+
+        assert client.account_status == AccountStatus.UNAUTHENTICATED
+
+    async def test_upload_auth_error_marks_generate_content_stream_unauthenticated(self):
+        client = GeminiClient()
+        client.client = MagicMock(spec=AsyncSession)
+        with (
+            patch.object(GeminiClient, "_sync_activity", AsyncMock()),
+            patch(
+                "gemini_webapi.client.upload_file",
+                AsyncMock(side_effect=AuthError("upload denied")),
+            ),
+        ):
+            try:
+                async for _chunk in client.generate_content_stream("hi", files=[b"data"]):
+                    pass
+            except AuthError:
+                pass
+            else:
+                self.fail("generate_content_stream did not raise AuthError")
+
+        assert client.account_status == AccountStatus.UNAUTHENTICATED
+
 
 class TestSignInGuard(unittest.TestCase):
     def test_init_payload_extracts_escaped_skill_push_id_and_pctx(self):
@@ -586,6 +767,86 @@ class TestCookieCacheRotation(unittest.IsolatedAsyncioTestCase):
             assert session.post.await_count == 1
             assert extract_cookie_value(jar, "__Secure-1PSIDTS") == "new-ts"
 
+    async def test_auth_status_from_rotation_raises_auth_error(self):
+        for status_code in (401,):
+            with (
+                tempfile.TemporaryDirectory() as directory,
+                patch(
+                    "gemini_webapi.utils.rotate_1psidts.get_cookie_cache_dir",
+                    return_value=Path(directory),
+                ),
+            ):
+                jar = Cookies()
+                jar.set("__Secure-1PSID", "psid", domain=".google.com", secure=True)
+                response = MagicMock(spec=Response)
+                response.status_code = status_code
+                session = MagicMock(spec=AsyncSession)
+                session.cookies = jar
+                session.post = AsyncMock(return_value=response)
+                raised: AuthError | None = None
+                try:
+                    await rotate_1psidts(session, base_psid="psid")
+                except AuthError as exc:
+                    raised = exc
+                assert raised is not None
+                assert str(status_code) in str(raised)
+
+    async def test_forbidden_status_from_rotation_is_not_auth_error(self):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch(
+                "gemini_webapi.utils.rotate_1psidts.get_cookie_cache_dir",
+                return_value=Path(directory),
+            ),
+        ):
+            jar = Cookies()
+            jar.set("__Secure-1PSID", "psid", domain=".google.com", secure=True)
+            response = MagicMock(spec=Response)
+            response.status_code = 403
+            response.raise_for_status = MagicMock(side_effect=HTTPError("403 Forbidden"))
+            session = MagicMock(spec=AsyncSession)
+            session.cookies = jar
+            session.post = AsyncMock(return_value=response)
+            raised: HTTPError | None = None
+            try:
+                await rotate_1psidts(session, base_psid="psid")
+            except AuthError:
+                raise AssertionError("unexpected AuthError") from None
+            except HTTPError as exc:
+                raised = exc
+            assert raised is not None
+
+
+class TestUploadAuth(unittest.IsolatedAsyncioTestCase):
+    async def test_auth_status_from_upload_raises_auth_error(self):
+        for status_code in (401,):
+            response = MagicMock(spec=Response)
+            response.status_code = status_code
+            session = MagicMock(spec=AsyncSession)
+            session.post = AsyncMock(return_value=response)
+            raised: AuthError | None = None
+            try:
+                await upload_file(b"hello", client=session, push_id="feeds/test")
+            except AuthError as exc:
+                raised = exc
+            assert raised is not None
+            assert str(status_code) in str(raised)
+
+    async def test_forbidden_status_from_upload_is_not_auth_error(self):
+        response = MagicMock(spec=Response)
+        response.status_code = 403
+        response.raise_for_status = MagicMock(side_effect=HTTPError("403 Forbidden"))
+        session = MagicMock(spec=AsyncSession)
+        session.post = AsyncMock(return_value=response)
+        raised: HTTPError | None = None
+        try:
+            await upload_file(b"hello", client=session, push_id="feeds/test")
+        except AuthError:
+            raise AssertionError("unexpected AuthError") from None
+        except HTTPError as exc:
+            raised = exc
+        assert raised is not None
+
 
 class TestBrowserCacheLookup(unittest.IsolatedAsyncioTestCase):
     async def test_browser_cookies_use_the_stable_browser_cache_slot(self):
@@ -688,6 +949,44 @@ class TestInitLifecycle(unittest.IsolatedAsyncioTestCase):
         assert client._running is False
         assert client._initializing is False
         save.assert_not_called()
+
+    async def test_auth_error_from_access_token_marks_unauthenticated(self):
+        client = GeminiClient(cookies="__Secure-1PSID=psid")
+        with patch(
+            "gemini_webapi.client.get_access_token",
+            AsyncMock(side_effect=AuthError("rejected")),
+        ):
+            try:
+                await client.init(auto_refresh=False)
+            except AuthError:
+                pass
+            else:
+                self.fail("init did not raise AuthError")
+
+        assert client.account_status == AccountStatus.UNAUTHENTICATED
+
+    async def test_auth_error_from_init_rpc_marks_unauthenticated(self):
+        client = GeminiClient(cookies="__Secure-1PSID=psid")
+        with (
+            patch(
+                "gemini_webapi.client.get_access_token",
+                AsyncMock(return_value=_init_session()),
+            ),
+            patch.object(
+                GeminiClient,
+                "_init_rpc",
+                AsyncMock(side_effect=AuthError("denied")),
+            ),
+        ):
+            try:
+                await client.init(auto_refresh=False)
+            except AuthError:
+                pass
+            else:
+                self.fail("init did not raise AuthError")
+
+        assert client.account_status == AccountStatus.UNAUTHENTICATED
+        assert client._running is False
 
     async def test_the_language_can_be_overridden(self):
         client = GeminiClient(cookies="__Secure-1PSID=psid")
