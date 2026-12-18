@@ -67,7 +67,7 @@ class ResearchMixin:
 
         Deep research is an ordinary multi-turn chat using `tool="deep_research"`, so the
         turn goes through `ChatSession.send_message` and inherits the account check,
-        activity sync, retries and `last_output` bookkeeping of the normal generation path.
+        retries and `last_output` bookkeeping of the normal generation path.
         Only the recovery below is research-specific: a research turn can land server-side
         while the request itself fails, so the chat is re-read before the error surfaces.
         """
@@ -128,8 +128,8 @@ class ResearchMixin:
         if chat is None:
             chat = self.start_chat(model=model)
 
-        # No preflight gate here: `generate_content()` already checks the account status and
-        # syncs activity for every `tool="deep_research"` request.
+        # No preflight gate here: `generate_content()` already checks the account status for
+        # every `tool="deep_research"` request.
         output = await self._collect_research_output(chat, prompt)
 
         plan = output.deep_research_plan

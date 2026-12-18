@@ -169,6 +169,58 @@ class TestProtocolHardening(unittest.IsolatedAsyncioTestCase):
             assert session.memory_options_enabled is memory_enabled
             assert session.auto_model_selection_enabled is auto_selection_enabled
 
+    async def test_fetch_preferences_payload_includes_field_324(self):
+        client = GeminiClient()
+        with patch.object(
+            GeminiClient,
+            "_batch_execute",
+            AsyncMock(return_value=_response(text="")),
+        ) as batch:
+            await client._fetch_preferences()
+
+        payload = json.loads(batch.call_args.args[0][0].payload)
+        assert payload[1][-2:] == [324, 348]
+        assert len(payload[1]) == 200
+
+    async def test_sync_activity_throttles_repeated_calls_for_ten_seconds(self):
+        client = GeminiClient()
+        batch = AsyncMock(return_value=_response(text=""))
+        with patch.object(GeminiClient, "_batch_execute", batch):
+            with patch("gemini_webapi.client.time.time", return_value=1000.0):
+                await client._sync_activity()
+            with patch("gemini_webapi.client.time.time", return_value=1009.0):
+                await client._sync_activity()
+            assert batch.await_count == 1
+            with patch("gemini_webapi.client.time.time", return_value=1010.0):
+                await client._sync_activity()
+            assert batch.await_count == 2
+
+    async def test_activity_watchdog_uses_five_minute_interval(self):
+        client = GeminiClient()
+        client._running = True
+        client.last_activity_time = 1000.0
+        now = [1000.0]
+        sleeps: list[float] = []
+
+        async def fake_sleep(delay: float) -> None:
+            sleeps.append(delay)
+            now[0] += delay
+
+        def stop() -> None:
+            client._running = False
+
+        sync = AsyncMock(side_effect=stop)
+        with (
+            patch("gemini_webapi.client.time.time", side_effect=lambda: now[0]),
+            patch("gemini_webapi.client.asyncio.sleep", fake_sleep),
+            patch.object(GeminiClient, "_sync_activity", sync),
+        ):
+            await client.start_activity_watchdog()
+
+        assert sum(sleeps) == 300.0
+        sync.assert_awaited_once()
+        assert client._running is False
+
     async def test_recent_chats_and_read_chat_use_live_payloads(self):
         client = GeminiClient()
         recent_response = _response(
@@ -437,8 +489,9 @@ class TestProtocolHardening(unittest.IsolatedAsyncioTestCase):
                 yield
             raise AuthError("processSession authentication failed: denied")
 
+        sync = AsyncMock()
         with (
-            patch.object(GeminiClient, "_sync_activity", AsyncMock()),
+            patch.object(GeminiClient, "_sync_activity", sync),
             patch.object(GeminiClient, "_generate_process_session", refused),
         ):
             try:
@@ -448,6 +501,7 @@ class TestProtocolHardening(unittest.IsolatedAsyncioTestCase):
             else:
                 self.fail("generate_content did not raise AuthError")
 
+        sync.assert_not_awaited()
         assert client.account_status == AccountStatus.UNAUTHENTICATED
 
     async def test_generate_content_stream_auth_error_marks_unauthenticated(self):
@@ -467,8 +521,9 @@ class TestProtocolHardening(unittest.IsolatedAsyncioTestCase):
                 yield
             raise AuthError("processSession authentication failed: denied")
 
+        sync = AsyncMock()
         with (
-            patch.object(GeminiClient, "_sync_activity", AsyncMock()),
+            patch.object(GeminiClient, "_sync_activity", sync),
             patch.object(GeminiClient, "_generate_process_session", refused),
         ):
             try:
@@ -479,6 +534,7 @@ class TestProtocolHardening(unittest.IsolatedAsyncioTestCase):
             else:
                 self.fail("generate_content_stream did not raise AuthError")
 
+        sync.assert_not_awaited()
         assert client.account_status == AccountStatus.UNAUTHENTICATED
 
     async def test_auto_refresh_auth_error_marks_unauthenticated(self):
@@ -518,6 +574,25 @@ class TestProtocolHardening(unittest.IsolatedAsyncioTestCase):
             assert str(status_code) in str(raised)
             assert client.account_status == AccountStatus.UNAUTHENTICATED
             close.assert_awaited_once()
+
+    async def test_batch_execute_uses_initial_headers_before_model_loaded(self):
+        client = GeminiClient()
+        client._running = True
+        response = _response()
+        session = MagicMock(spec=AsyncSession)
+        session.post = AsyncMock(return_value=response)
+        client.client = session
+
+        await client._batch_execute([RPCData(rpcid=GRPC.GET_USER_STATUS, payload="[1]")])
+
+        assert session.post.await_args is not None
+        headers = session.post.await_args.kwargs["headers"]
+        assert headers["x-goog-ext-73010989-jspb"] == "[]"
+        header = json.loads(headers["x-goog-ext-525001261-jspb"])
+        assert header[14] is None
+        assert header[15] is None
+        assert header[24] is None
+        assert header[28] == [1]
 
     async def test_batch_execute_forbidden_status_is_not_auth_error(self):
         client = GeminiClient()
@@ -560,8 +635,9 @@ class TestProtocolHardening(unittest.IsolatedAsyncioTestCase):
     async def test_upload_auth_error_marks_generate_content_unauthenticated(self):
         client = GeminiClient()
         client.client = MagicMock(spec=AsyncSession)
+        sync = AsyncMock()
         with (
-            patch.object(GeminiClient, "_sync_activity", AsyncMock()),
+            patch.object(GeminiClient, "_sync_activity", sync),
             patch(
                 "gemini_webapi.client.upload_file",
                 AsyncMock(side_effect=AuthError("upload denied")),
@@ -574,13 +650,15 @@ class TestProtocolHardening(unittest.IsolatedAsyncioTestCase):
             else:
                 self.fail("generate_content did not raise AuthError")
 
+        sync.assert_not_awaited()
         assert client.account_status == AccountStatus.UNAUTHENTICATED
 
     async def test_upload_auth_error_marks_generate_content_stream_unauthenticated(self):
         client = GeminiClient()
         client.client = MagicMock(spec=AsyncSession)
+        sync = AsyncMock()
         with (
-            patch.object(GeminiClient, "_sync_activity", AsyncMock()),
+            patch.object(GeminiClient, "_sync_activity", sync),
             patch(
                 "gemini_webapi.client.upload_file",
                 AsyncMock(side_effect=AuthError("upload denied")),
@@ -594,6 +672,7 @@ class TestProtocolHardening(unittest.IsolatedAsyncioTestCase):
             else:
                 self.fail("generate_content_stream did not raise AuthError")
 
+        sync.assert_not_awaited()
         assert client.account_status == AccountStatus.UNAUTHENTICATED
 
 

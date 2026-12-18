@@ -63,12 +63,34 @@ class TestModelHeader(unittest.TestCase):
         assert header[4] is None
         assert header[6] == "en-GB"
         assert header[8] == CLIENT_CAPABILITIES
+        assert 43 in header[8]
         assert header[14] == 8
         assert header[16] == "359D5237-CF72-480C-B8E7-2D164264D380"
         assert header[17] == ["boq_gemini-web-uiserver_20261213.16_p0"]
         assert header[24] == "gemini-carbon"
         assert header[27] == "Africa/Cairo"
         assert header[28] == [1, None, None, None, 1]
+
+    def test_json_header_before_model_loaded_omits_model_fields(self):
+        context = ModelHeaderContext(
+            language="vi",
+            build_label="build",
+            session_uuid="359D5237-CF72-480C-B8E7-2D164264D380",
+            timezone="Asia/Saigon",
+        )
+        header = json.loads(build_model_header_json(context, include_model=False))
+
+        assert header[6] == "vi"
+        assert header[8] == CLIENT_CAPABILITIES
+        assert header[14] is None
+        assert header[15] is None
+        assert header[16] == "359D5237-CF72-480C-B8E7-2D164264D380"
+        assert header[17] == ["build"]
+        assert header[24] is None
+        assert header[27] == "Asia/Saigon"
+        assert header[28] == [1]
+        headers = build_model_headers(context, include_model=False)
+        assert headers["x-goog-ext-73010989-jspb"] == "[]"
 
     def test_binary_header_fields(self):
         message = parse_message(base64.b64decode(build_model_header_bin(self._context())))

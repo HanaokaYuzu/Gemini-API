@@ -120,6 +120,11 @@ _USAGE_JS_ASSET_RE = re.compile(
 _USAGE_ASSET_HOST_SUFFIXES = ("google.com", "gstatic.com")
 _MODEL_VERSION_PREFIX_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)?-")
 
+# Activity state sync (ESY5D [5]) runs on a ~5 minute heartbeat and throttles
+# activity-triggered syncs to at most one every 10 seconds.
+_ACTIVITY_SYNC_INTERVAL = 300.0
+_ACTIVITY_SYNC_MIN_INTERVAL = 10.0
+
 
 def _is_trusted_https_url(url: str, host_suffixes: tuple[str, ...]) -> bool:
     """Whether a URL is HTTPS and its host belongs to one of the given domains."""
@@ -662,15 +667,14 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
         self.close_task = asyncio.create_task(self.close(self.close_delay))
 
     async def start_activity_watchdog(self) -> None:
-        """Start the background task to ensure periodic activity calls."""
+        """Start the background task to ensure periodic activity heartbeat calls."""
         while self._running:
-            interval = random.uniform(60, 120)  # Random interval between 60 and 120 seconds
             while self._running:
                 elapsed = time.time() - self.last_activity_time
-                remaining = interval - elapsed
+                remaining = _ACTIVITY_SYNC_INTERVAL - elapsed
                 if remaining <= 0:
                     break
-                await asyncio.sleep(min(remaining, 10))
+                await asyncio.sleep(min(remaining, 1))
 
             if not self._running:
                 break
@@ -1173,7 +1177,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                         "205,206,207,210,211,215,217,221,222,223,228,232,233,234,235,236,"
                         "238,239,244,245,247,248,249,250,251,252,254,255,256,257,259,260,"
                         "261,265,266,270,272,280,287,291,293,296,297,301,303,312,315,316,"
-                        "317,318,319,320,348]]"
+                        "317,318,319,320,324,348]]"
                     ),
                 )
             ]
@@ -1187,11 +1191,14 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
 
     async def _sync_activity(self) -> None:
         """Sync user activity status and maintain session heartbeat."""
-        self.last_activity_time = time.time()
+        now = time.time()
+        if self.last_activity_time and now - self.last_activity_time < _ACTIVITY_SYNC_MIN_INTERVAL:
+            return
 
         if not self._check_account_status():
             return
 
+        self.last_activity_time = now
         response = await self._batch_execute(
             [
                 RPCData(
@@ -1910,8 +1917,6 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
         file_data = None
         if files:
             try:
-                await self._sync_activity()
-
                 uploaded_urls = await asyncio.gather(
                     *(
                         upload_file(
@@ -1932,8 +1937,6 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
             ]
 
         try:
-            await self._sync_activity()
-
             session_state = {
                 "last_texts": {},
                 "last_thoughts": {},
@@ -2104,8 +2107,6 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
         file_data = None
         if files:
             try:
-                await self._sync_activity()
-
                 uploaded_urls = await asyncio.gather(
                     *(
                         upload_file(
@@ -2126,8 +2127,6 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
             ]
 
         try:
-            await self._sync_activity()
-
             session_state = {
                 "last_texts": {},
                 "last_thoughts": {},
@@ -2749,9 +2748,11 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
             if self.session_id:
                 params["f.sid"] = self.session_id
 
+            selected_model = self._default_model()
             model_headers = build_model_headers(
-                self._model_header_context(),
+                self._model_header_context(selected_model),
                 session_uuid=self._sessionid,
+                include_model=selected_model is not None,
             )
             # batchexecute uses the JSON/JSPB representation; the binary variants
             # belong to the processSession WebChannel.

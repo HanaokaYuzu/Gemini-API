@@ -30,7 +30,7 @@ MODEL_HEADER_525005358_BIN_KEY = "x-goog-ext-525005358-bin"
 # Capability ids advertised by the web client. This is deliberately separate
 # from account capability flags: it describes what the client supports, not
 # what the account may use.
-CLIENT_CAPABILITIES = [4, 33, 22, 5, 6, 8, 16, 19, 20, 38, 41, 52]
+CLIENT_CAPABILITIES = [4, 33, 22, 5, 6, 8, 16, 19, 20, 38, 41, 43, 52]
 
 # Default model-slug index in the JSON header; configurable because it has
 # moved before.
@@ -91,7 +91,7 @@ def _b64(data: bytes) -> str:
     return base64.b64encode(data).decode("ascii")
 
 
-def build_model_header_json(ctx: ModelHeaderContext) -> str:
+def build_model_header_json(ctx: ModelHeaderContext, *, include_model: bool = True) -> str:
     """Return the sparse JSON array used by ``x-goog-ext-525001261-jspb``."""
     # 29 slots cover header index 28, the highest index used.
     header: list[object] = [None] * 29
@@ -100,17 +100,18 @@ def build_model_header_json(ctx: ModelHeaderContext) -> str:
     if ctx.temporary:
         header[7] = 1
     header[8] = list(ctx.capability_ids)
-    header[14] = ctx.model_number
-    if ctx.thinking or ctx.thinking_level != 1:
-        header[15] = ctx.thinking_level
+    if include_model:
+        header[14] = ctx.model_number
+        if ctx.thinking or ctx.thinking_level != 1:
+            header[15] = ctx.thinking_level
     if ctx.session_uuid:
         header[16] = ctx.session_uuid
     if ctx.build_label:
         header[17] = [ctx.build_label]
-    if ctx.slug and 0 <= ctx.slug_index < len(header):
+    if include_model and ctx.slug and 0 <= ctx.slug_index < len(header):
         header[ctx.slug_index] = ctx.slug
     header[27] = ctx.timezone
-    header[28] = DEFAULT_TRAILING_FLAGS
+    header[28] = DEFAULT_TRAILING_FLAGS if include_model else [1]
     return msgspec.json.encode(header).decode("utf-8")
 
 
@@ -173,12 +174,14 @@ def build_model_headers(
     ctx: ModelHeaderContext,
     *,
     session_uuid: str | None = None,
+    include_model: bool = True,
 ) -> dict[str, str]:
     """Build every model-selection header for one request.
 
     ``session_uuid`` overrides ``ctx.session_uuid`` for callers that generate a
-    fresh id per request. The returned dictionary is safe to merge into a
-    ``curl_cffi`` header mapping.
+    fresh id per request. ``include_model`` omits model-specific fields for
+    requests sent before the model list is initialized. The returned dictionary
+    is safe to merge into a ``curl_cffi`` header mapping.
     """
     if session_uuid:
         ctx = ModelHeaderContext(
@@ -202,9 +205,9 @@ def build_model_headers(
     request_uuid = ctx.request_uuid or ctx.session_uuid
 
     return {
-        MODEL_HEADER_KEY: build_model_header_json(ctx),
+        MODEL_HEADER_KEY: build_model_header_json(ctx, include_model=include_model),
         MODEL_HEADER_BIN_KEY: build_model_header_bin(ctx),
-        MODEL_HEADER_73010989_KEY: "[0]",
+        MODEL_HEADER_73010989_KEY: "[0]" if include_model else "[]",
         MODEL_HEADER_73010989_BIN_KEY: _b64(encode_message({1: 0})),
         MODEL_HEADER_73010990_BIN_KEY: _b64(encode_message({1: 0, 2: 0, 3: 0})),
         MODEL_HEADER_525005358_KEY: msgspec.json.encode([request_uuid, 1]).decode("utf-8"),
