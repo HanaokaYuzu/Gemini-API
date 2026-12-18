@@ -272,7 +272,6 @@ async def _init_client(client: Any) -> None:
                 "auto_close",
                 "close_delay",
                 "auto_refresh",
-                "refresh_interval",
                 "watchdog_timeout",
                 "impersonate",
                 "verbose",

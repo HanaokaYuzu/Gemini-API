@@ -57,8 +57,9 @@ class Endpoint(StrEnum):
     GOOGLE = "https://www.google.com"
     INIT = "https://gemini.google.com/app"
     ROTATE_COOKIES = "https://accounts.google.com/RotateCookies"
-    UPLOAD = "https://content-push.googleapis.com/upload"
-    SKILL_UPLOAD = "https://contribution.usercontent.google.com/upload?upload_schema=agent_skills"
+    ROTATE_COOKIES_PAGE = "https://accounts.google.com/RotateCookiesPage"
+    UPLOAD = "https://push.clients6.google.com/upload/"
+    SKILL_UPLOAD = "https://contribution.usercontent.google.com/upload"
     BATCH_EXEC = "https://gemini.google.com/_/BardChatUi/data/batchexecute"
     USAGE_PAGE = "https://gemini.google.com/usage"
     GRAPHQL_USAGE = (
@@ -156,9 +157,23 @@ _GEMINI_HEADERS = {
     "Content-Type": "application/x-www-form-urlencoded;charset=utf-8",
     **_REFERER_HEADERS,
 }
+_ROTATE_COOKIES_PAGE_HEADERS = {
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/jxl,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
+    "Referer": "https://gemini.google.com/",
+    "Sec-Fetch-Dest": "iframe",
+    "Sec-Fetch-Mode": "navigate",
+    "Sec-Fetch-Site": "same-site",
+    "Upgrade-Insecure-Requests": "1",
+}
 _ROTATE_COOKIES_HEADERS = {
+    "Accept": "*/*",
+    "Cache-Control": "no-cache",
     "Content-Type": "application/json",
     "Origin": "https://accounts.google.com",
+    "Pragma": "no-cache",
+    "Sec-Fetch-Dest": "empty",
+    "Sec-Fetch-Mode": "same-origin",
+    "Sec-Fetch-Site": "same-origin",
 }
 _UPLOAD_HEADERS = {"X-Tenant-Id": "bard-storage"}
 
@@ -167,6 +182,7 @@ class Headers(Enum):
     REFERER = _REFERER_HEADERS
     SAME_DOMAIN = _SAME_DOMAIN_HEADERS
     GEMINI = _GEMINI_HEADERS
+    ROTATE_COOKIES_PAGE = _ROTATE_COOKIES_PAGE_HEADERS
     ROTATE_COOKIES = _ROTATE_COOKIES_HEADERS
     UPLOAD = _UPLOAD_HEADERS
 

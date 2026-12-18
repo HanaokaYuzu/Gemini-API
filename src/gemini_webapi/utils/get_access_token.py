@@ -42,9 +42,30 @@ from .decorators import (
 from .load_browser_cookies import HAS_BC3, load_browser_cookies
 from .logger import logger
 from .rotate_1psidts import (
+    RotationSettings,
+    _parse_rotation_settings,
     extract_cookie_value,
     get_cookies_cache_path,
 )
+
+
+class InitPayload(NamedTuple):
+    """Parsed init-page values shared by the init and session records."""
+
+    access_token: str | None
+    build_label: str | None
+    session_id: str | None
+    language: str | None
+    push_id: str | None
+    server_token: str | None
+    api_key: str | None
+    client_pctx: str | None
+    skill_push_id: str | None
+    model_slugs: list[str]
+    obfuscated_gaia_id: str | None
+    process_session_base_url: str | None
+    upload_base_url: str | None
+    rotation_settings: RotationSettings | None
 
 
 class InitSession(NamedTuple):
@@ -77,6 +98,10 @@ class InitSession(NamedTuple):
         browser-imported cookie cache key.
     obfuscated_gaia_id: `str | None`
         Obfuscated Gaia ID from the ``W3Yyqf`` config field.
+    upload_base_url: `str | None`
+        Upload base URL from the ``h1eoVe`` config field.
+    rotation_settings: `RotationSettings | None`
+        Cookie rotation page URL and parameters from the init page config.
 
     """
 
@@ -92,6 +117,8 @@ class InitSession(NamedTuple):
     model_slugs: list[str]
     obfuscated_gaia_id: str | None
     process_session_base_url: str | None
+    upload_base_url: str | None
+    rotation_settings: RotationSettings | None
     client: AsyncSession
     cookie_source: str
     base_psid: str | None
@@ -111,7 +138,10 @@ _SERVER_TOKEN_RE = re.compile(r'"PI9WOb":\s*"((?:[^"\\]|\\.)*)"')
 _API_KEY_RE = re.compile(r'"d2zJAe":\s*"((?:[^"\\]|\\.)*)"')
 _CLIENT_PCTX_RE = re.compile(r'\\?"Ylro7b\\?"\s*:\s*\\?"((?:[^"\\]|\\.)+?)\\?"')
 _SKILL_PUSH_ID_RE = re.compile(r'\\?"45785737\\?"\s*:\s*\\?"(feeds/(?:[^"\\]|\\.)+?)\\?"')
+_SKILL_PUSH_FLAG_RE = re.compile(r'\\?"45785736\\?"\s*:\s*(true|false)')
+_SKILL_PUSH_FALLBACK_RE = re.compile(r'\\?"KnDnFf\\?"\s*:\s*\\?"(feeds/(?:[^"\\]|\\.)+?)\\?"')
 _OBFUSCATED_GAIA_ID_RE = re.compile(r'\\?"W3Yyqf\\?"\s*:\s*\\?"([0-9]{20,})\\?"')
+_UPLOAD_BASE_RE = re.compile(r'\\?"h1eoVe\\?"\s*:\s*\\?"(https?:\\?/\\?/(?:[^"\\]|\\.)+?)\\?"')
 _PROCESS_SESSION_BASE_RE = re.compile(
     r'\\?"(GK6dn|HUGLxb)\\?"\s*:\s*\\?"(https?:\\?/\\?/(?:[^"\\]|\\.)+?)\\?"'
 )
@@ -293,25 +323,7 @@ async def _send_request(
     return response
 
 
-def _extract_payload(
-    response: Response,
-) -> (
-    tuple[
-        str | None,
-        str | None,
-        str | None,
-        str | None,
-        str | None,
-        str | None,
-        str | None,
-        str | None,
-        str | None,
-        list[str],
-        str | None,
-        str | None,
-    ]
-    | None
-):
+def _extract_payload(response: Response) -> InitPayload | None:
     """Extract init values from an init response, or `None` if the page carries none of them."""
     text = response.text
     access_token = _ACCESS_TOKEN_RE.search(text)
@@ -323,7 +335,15 @@ def _extract_payload(
     api_key = _API_KEY_RE.search(text)
     client_pctx = _CLIENT_PCTX_RE.search(text)
     skill_push_id = _SKILL_PUSH_ID_RE.search(text)
+    skill_push_flag = _SKILL_PUSH_FLAG_RE.search(text)
+    use_fallback = not skill_push_id or (
+        skill_push_flag is not None and skill_push_flag.group(1) == "false"
+    )
+    if use_fallback and (fallback_skill_push_id := _SKILL_PUSH_FALLBACK_RE.search(text)):
+        skill_push_id = fallback_skill_push_id
     obfuscated_gaia_id = _OBFUSCATED_GAIA_ID_RE.search(text)
+    upload_base = _UPLOAD_BASE_RE.search(text)
+    rotation_settings = _parse_rotation_settings(text)
     process_session_values: dict[str, str] = {}
     for key, url in _PROCESS_SESSION_BASE_RE.findall(text):
         process_session_values.setdefault(key, url)
@@ -336,19 +356,23 @@ def _extract_payload(
     if not (access_token or build_label or session_id or language or push_id):
         return None
 
-    return (
-        _unescape_value(access_token.group(1)) if access_token else None,
-        _unescape_value(build_label.group(1)) if build_label else None,
-        _unescape_value(session_id.group(1)) if session_id else None,
-        _unescape_value(language.group(1)) if language else None,
-        _unescape_value(push_id.group(1)) if push_id else None,
-        _unescape_value(server_token.group(1)) if server_token else None,
-        _unescape_value(api_key.group(1)) if api_key else None,
-        _unescape_value(client_pctx.group(1)) if client_pctx else None,
-        _unescape_value(skill_push_id.group(1)) if skill_push_id else None,
-        model_slugs,
-        _unescape_value(obfuscated_gaia_id.group(1)) if obfuscated_gaia_id else None,
-        process_session_base,
+    return InitPayload(
+        access_token=_unescape_value(access_token.group(1)) if access_token else None,
+        build_label=_unescape_value(build_label.group(1)) if build_label else None,
+        session_id=_unescape_value(session_id.group(1)) if session_id else None,
+        language=_unescape_value(language.group(1)) if language else None,
+        push_id=_unescape_value(push_id.group(1)) if push_id else None,
+        server_token=_unescape_value(server_token.group(1)) if server_token else None,
+        api_key=_unescape_value(api_key.group(1)) if api_key else None,
+        client_pctx=_unescape_value(client_pctx.group(1)) if client_pctx else None,
+        skill_push_id=_unescape_value(skill_push_id.group(1)) if skill_push_id else None,
+        model_slugs=model_slugs,
+        obfuscated_gaia_id=(
+            _unescape_value(obfuscated_gaia_id.group(1)) if obfuscated_gaia_id else None
+        ),
+        process_session_base_url=process_session_base,
+        upload_base_url=_unescape_value(upload_base.group(1)) if upload_base else None,
+        rotation_settings=rotation_settings,
     )
 
 
@@ -535,7 +559,7 @@ async def get_access_token(
                             )
                         continue
                     if payload := _extract_payload(response):
-                        access_token = payload[0]
+                        access_token = payload.access_token
                         # For authenticated candidate groups, require a valid access token.
                         # If no access token was returned (guest page), candidate failed to authenticate.
                         if not access_token and group_name != "Guest":
@@ -588,7 +612,7 @@ async def get_access_token(
         if result := await try_jars(cookie_jars_to_test):
             payload, group_name, pinned_psid, pinned_cache_key = result
             return InitSession(
-                *payload,
+                **payload._asdict(),
                 client=client,
                 cookie_source=group_name,
                 base_psid=pinned_psid,
@@ -655,7 +679,7 @@ async def get_access_token(
         if browser_entries and (result := await try_jars(browser_entries)):
             payload, group_name, pinned_psid, pinned_cache_key = result
             return InitSession(
-                *payload,
+                **payload._asdict(),
                 client=client,
                 cookie_source=group_name,
                 base_psid=pinned_psid,
@@ -723,7 +747,7 @@ async def get_access_token(
             if result := await try_jars(retries):
                 payload, group_name, pinned_psid, pinned_cache_key = result
                 return InitSession(
-                    *payload,
+                    **payload._asdict(),
                     client=client,
                     cookie_source=group_name,
                     base_psid=pinned_psid,

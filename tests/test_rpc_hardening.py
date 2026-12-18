@@ -37,6 +37,7 @@ from gemini_webapi.utils.get_access_token import (
     get_access_token,
 )
 from gemini_webapi.utils.rotate_1psidts import (
+    RotationSettings,
     extract_cookie_value,
     get_cookies_cache_path,
     rotate_1psidts,
@@ -55,6 +56,17 @@ def _response(url: str = "https://gemini.google.com/app", text: str = "") -> Mag
     response.status_code = 200
     response.text = text
     response.http_version = 2
+    return response
+
+
+def _rotation_page(
+    token: str = "token", interval: str = "600.0", og_pid: str = "658.0"
+) -> MagicMock:
+    response = MagicMock(spec=Response)
+    response.status_code = 200
+    response.http_version = 2
+    response.text = f"<script>init('{token}',  {og_pid} ,  0.0 ,  0.0 ,  {interval} )</script>"
+    response.raise_for_status = MagicMock()
     return response
 
 
@@ -84,6 +96,13 @@ def _init_session(language: str = "vi") -> InitSession:
         model_slugs=["gemini-hydrogen"],
         obfuscated_gaia_id="100993285818414993121",
         process_session_base_url="https://geminiweb-pa.clients6.google.com",
+        upload_base_url="https://push.clients6.google.com/upload/",
+        rotation_settings=RotationSettings(
+            page_url="https://accounts.google.com/RotateCookiesPage",
+            og_pid=658,
+            rot=3,
+            exp_id=0,
+        ),
         client=session,
         cookie_source="Base Cookies",
         base_psid="psid",
@@ -552,6 +571,47 @@ class TestProtocolHardening(unittest.IsolatedAsyncioTestCase):
 
         assert client.account_status == AccountStatus.UNAUTHENTICATED
 
+    async def test_auto_refresh_starts_immediately_and_uses_server_interval(self):
+        client = GeminiClient()
+        client._running = True
+        client.client = MagicMock(spec=AsyncSession)
+        sleeps: list[float] = []
+
+        async def fake_sleep(delay: float) -> None:
+            sleeps.append(delay)
+
+        rotate = AsyncMock(side_effect=[("new-ts", 120.0), AuthError("rejected")])
+        with (
+            patch("gemini_webapi.client.asyncio.sleep", side_effect=fake_sleep),
+            patch("gemini_webapi.client.random.uniform", return_value=0.25),
+            patch("gemini_webapi.client.rotate_1psidts", rotate),
+        ):
+            await client.start_auto_refresh()
+
+        assert sleeps == [0.25, 120.25, 120.25]
+        assert rotate.await_count == 2
+
+    async def test_auto_refresh_doubles_interval_on_failure(self):
+        client = GeminiClient()
+        client._running = True
+        client.client = MagicMock(spec=AsyncSession)
+        sleeps: list[float] = []
+
+        async def fake_sleep(delay: float) -> None:
+            sleeps.append(delay)
+
+        rotate = AsyncMock(
+            side_effect=[RuntimeError("boom"), ("new-ts", 600.0), AuthError("rejected")]
+        )
+        with (
+            patch("gemini_webapi.client.asyncio.sleep", side_effect=fake_sleep),
+            patch("gemini_webapi.client.random.uniform", return_value=0.0),
+            patch("gemini_webapi.client.rotate_1psidts", rotate),
+        ):
+            await client.start_auto_refresh()
+
+        assert sleeps == [0.0, 1200.0, 600.0, 600.0]
+
     async def test_batch_execute_auth_status_marks_unauthenticated(self):
         for status_code in (401,):
             client = GeminiClient()
@@ -658,6 +718,7 @@ class TestProtocolHardening(unittest.IsolatedAsyncioTestCase):
             client = GeminiClient()
             client.client = MagicMock(spec=AsyncSession)
             client.client_pctx = "CgcSBWjK7pYx"
+            client.upload_base_url = "https://push.clients6.google.com/upload/"
             upload = AsyncMock(side_effect=AuthError("upload denied"))
             raised: AuthError | None = None
             with patch("gemini_webapi.client.upload_file", upload):
@@ -673,6 +734,10 @@ class TestProtocolHardening(unittest.IsolatedAsyncioTestCase):
             assert raised is not None
             assert upload.await_args is not None
             assert upload.await_args.kwargs["client_pctx"] == "CgcSBWjK7pYx"
+            assert (
+                upload.await_args.kwargs["upload_base_url"]
+                == "https://push.clients6.google.com/upload/"
+            )
 
     async def test_upload_auth_error_marks_generate_content_stream_unauthenticated(self):
         client = GeminiClient()
@@ -699,25 +764,56 @@ class TestProtocolHardening(unittest.IsolatedAsyncioTestCase):
 
 class TestSignInGuard(unittest.TestCase):
     def test_init_payload_extracts_escaped_skill_push_id_and_pctx(self):
+        config0: list[Any] = [None] * 24
+        config0[0] = [0, "www.gstatic.com", "og.qtm", "com.vn", "vi", "321", 0]
+        config0[23] = [
+            [None, None, None, "https://accounts.google.com/RotateCookiesPage"],
+            4,
+            None,
+            None,
+            None,
+            7,
+            0,
+        ]
         text = (
             '"SNlM0e":"token" '
             r"\"Ylro7b\":\"CgcSBWjK7pYx\" "
             r"\"45785737\":\"feeds/or3baakvdgsg4i\" "
             '"W3Yyqf":"100993285818414993121" '
-            '"GK6dn":"https://geminiweb-pa.clients6.google.com"'
+            '"h1eoVe":"https://push.clients6.google.com/upload/" '
+            '"GK6dn":"https://geminiweb-pa.clients6.google.com" '
+            f"gbar_={{CONFIG:{json.dumps([config0])}}}"
         )
         payload = _extract_payload(_response(text=text))
         assert payload is not None
-        assert payload[7] == "CgcSBWjK7pYx"
-        assert payload[8] == "feeds/or3baakvdgsg4i"
-        assert payload[10] == "100993285818414993121"
-        assert payload[11] == "https://geminiweb-pa.clients6.google.com"
+        assert payload.client_pctx == "CgcSBWjK7pYx"
+        assert payload.skill_push_id == "feeds/or3baakvdgsg4i"
+        assert payload.obfuscated_gaia_id == "100993285818414993121"
+        assert payload.process_session_base_url == "https://geminiweb-pa.clients6.google.com"
+        assert payload.upload_base_url == "https://push.clients6.google.com/upload/"
+        assert payload.rotation_settings == RotationSettings(
+            page_url="https://accounts.google.com/RotateCookiesPage",
+            og_pid=321,
+            rot=4,
+            exp_id=7,
+        )
+
+    def test_init_payload_uses_skill_push_fallback_when_flag_disabled(self):
+        text = (
+            '"SNlM0e":"token" '
+            r"\"45785736\":false "
+            r"\"45785737\":\"feeds/or3baakvdgsg4i\" "
+            r"\"KnDnFf\":\"feeds/nrij2vo2gajxiu\""
+        )
+        payload = _extract_payload(_response(text=text))
+        assert payload is not None
+        assert payload.skill_push_id == "feeds/nrij2vo2gajxiu"
 
     def test_init_payload_decodes_escaped_process_session_base_url(self):
         text = r'"SNlM0e":"token" \"GK6dn\":\"https:\/\/geminiweb-pa.clients6.google.com\"'
         payload = _extract_payload(_response(text=text))
         assert payload is not None
-        assert payload[11] == "https://geminiweb-pa.clients6.google.com"
+        assert payload.process_session_base_url == "https://geminiweb-pa.clients6.google.com"
 
     def test_a_gemini_response_is_accepted(self):
         assert _is_gemini_response(_response("https://gemini.google.com/app"))
@@ -913,6 +1009,7 @@ class TestCookieCacheRotation(unittest.IsolatedAsyncioTestCase):
             response = MagicMock(spec=Response)
             response.status_code = 200
             response.http_version = 2
+            response.text = ""
             response.raise_for_status = MagicMock()
 
             async def fake_post(**kwargs):
@@ -921,13 +1018,141 @@ class TestCookieCacheRotation(unittest.IsolatedAsyncioTestCase):
 
             session = MagicMock(spec=AsyncSession)
             session.cookies = jar
+            session.get = AsyncMock(return_value=_rotation_page())
             session.post = AsyncMock(side_effect=fake_post)
 
-            assert await rotate_1psidts(session, base_psid="psid") == "new-ts"
+            assert await rotate_1psidts(session, base_psid="psid") == ("new-ts", None)
             jar.set("__Secure-1PSIDTS", "stale-ts", domain=".google.com", secure=True)
-            assert await rotate_1psidts(session, base_psid="psid") == "new-ts"
+            assert await rotate_1psidts(session, base_psid="psid") == ("new-ts", None)
+            assert session.get.await_count == 1
             assert session.post.await_count == 1
             assert extract_cookie_value(jar, "__Secure-1PSIDTS") == "new-ts"
+
+    async def test_rotation_returns_server_interval(self):
+        async def check_interval(body: str, expected: float | None) -> None:
+            with (
+                tempfile.TemporaryDirectory() as directory,
+                patch(
+                    "gemini_webapi.utils.rotate_1psidts.get_cookie_cache_dir",
+                    return_value=Path(directory),
+                ),
+            ):
+                jar = Cookies()
+                jar.set("__Secure-1PSID", "psid", domain=".google.com", secure=True)
+                response = MagicMock(spec=Response)
+                response.status_code = 200
+                response.http_version = 2
+                response.text = body
+                response.raise_for_status = MagicMock()
+
+                async def fake_post(**kwargs):
+                    jar.set("__Secure-1PSIDTS", "new-ts", domain=".google.com", secure=True)
+                    return response
+
+                session = MagicMock(spec=AsyncSession)
+                session.cookies = jar
+                session.get = AsyncMock(return_value=_rotation_page())
+                session.post = AsyncMock(side_effect=fake_post)
+
+                new_ts, interval = await rotate_1psidts(session, base_psid="psid")
+                assert new_ts == "new-ts"
+                assert interval == expected
+
+        await check_interval(')]}\'\n\n[["identity.hfcr",600],["di",8]]', 600.0)
+        await check_interval(')]}\'\n\n[["identity.hfcr",30],["di",8]]', 60.0)
+        await check_interval("not-json", None)
+
+    async def test_rotation_matches_live_page_params_headers_and_body(self):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch(
+                "gemini_webapi.utils.rotate_1psidts.get_cookie_cache_dir",
+                return_value=Path(directory),
+            ),
+        ):
+            jar = Cookies()
+            jar.set("__Secure-1PSID", "psid", domain=".google.com", secure=True)
+            response = MagicMock(spec=Response)
+            response.status_code = 200
+            response.http_version = 2
+            response.text = ')]}\'\n[["identity.hfcr",600]]'
+            response.raise_for_status = MagicMock()
+
+            async def fake_post(**kwargs):
+                jar.set("__Secure-1PSIDTS", "new-ts", domain=".google.com", secure=True)
+                return response
+
+            session = MagicMock(spec=AsyncSession)
+            session.cookies = jar
+            session.get = AsyncMock(
+                return_value=_rotation_page(token="-574451001510823089", og_pid="321.0")
+            )
+            session.post = AsyncMock(side_effect=fake_post)
+            settings = RotationSettings(
+                page_url="https://accounts.google.com/RotateCookiesPage",
+                og_pid=321,
+                rot=4,
+                exp_id=7,
+            )
+
+            await rotate_1psidts(session, base_psid="psid", rotation_settings=settings)
+
+            assert session.get.await_args is not None
+            get_args = session.get.await_args
+            assert get_args.args[0] == settings.page_url
+            assert get_args.kwargs["params"] == {
+                "og_pid": "321",
+                "rot": "4",
+                "origin": "https://gemini.google.com",
+                "exp_id": "7",
+            }
+            page_url = (
+                "https://accounts.google.com/RotateCookiesPage?"
+                "og_pid=321&rot=4&origin=https%3A%2F%2Fgemini.google.com&exp_id=7"
+            )
+            assert get_args.kwargs["headers"]["Referer"] == "https://gemini.google.com/"
+
+            assert session.post.await_args is not None
+            post_args = session.post.await_args
+            assert post_args.kwargs["url"] == Endpoint.ROTATE_COOKIES
+            assert post_args.kwargs["data"] == '[321,"-574451001510823089"]'
+            headers = post_args.kwargs["headers"]
+            assert headers["Referer"] == page_url
+            assert headers["Origin"] == "https://accounts.google.com"
+            assert headers["Content-Type"] == "application/json"
+            assert headers["Accept"] == "*/*"
+            assert headers["Cache-Control"] == "no-cache"
+            assert headers["Pragma"] == "no-cache"
+            assert headers["Sec-Fetch-Dest"] == "empty"
+            assert headers["Sec-Fetch-Mode"] == "same-origin"
+            assert headers["Sec-Fetch-Site"] == "same-origin"
+
+    async def test_rotation_page_rejects_malformed_init_params(self):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch(
+                "gemini_webapi.utils.rotate_1psidts.get_cookie_cache_dir",
+                return_value=Path(directory),
+            ),
+        ):
+            jar = Cookies()
+            jar.set("__Secure-1PSID", "psid", domain=".google.com", secure=True)
+            page = MagicMock(spec=Response)
+            page.status_code = 200
+            page.http_version = 2
+            page.text = "<script>init('token', 658.0.0, 0.0, 0.0, 600.0)</script>"
+            page.raise_for_status = MagicMock()
+            session = MagicMock(spec=AsyncSession)
+            session.cookies = jar
+            session.get = AsyncMock(return_value=page)
+            session.post = AsyncMock()
+            raised: ValueError | None = None
+            try:
+                await rotate_1psidts(session, base_psid="psid")
+            except ValueError as exc:
+                raised = exc
+            assert raised is not None
+            assert session.post.await_count == 0
 
     async def test_auth_status_from_rotation_raises_auth_error(self):
         for status_code in (401,):
@@ -944,6 +1169,7 @@ class TestCookieCacheRotation(unittest.IsolatedAsyncioTestCase):
                 response.status_code = status_code
                 session = MagicMock(spec=AsyncSession)
                 session.cookies = jar
+                session.get = AsyncMock(return_value=_rotation_page())
                 session.post = AsyncMock(return_value=response)
                 raised: AuthError | None = None
                 try:
@@ -968,6 +1194,7 @@ class TestCookieCacheRotation(unittest.IsolatedAsyncioTestCase):
             response.raise_for_status = MagicMock(side_effect=HTTPError("403 Forbidden"))
             session = MagicMock(spec=AsyncSession)
             session.cookies = jar
+            session.get = AsyncMock(return_value=_rotation_page())
             session.post = AsyncMock(return_value=response)
             raised: HTTPError | None = None
             try:
@@ -1013,6 +1240,27 @@ class TestUploadAuth(unittest.IsolatedAsyncioTestCase):
         assert headers["X-Client-Pctx"] == "CgcSBWjK7pYx"
         assert headers["Push-ID"] == "feeds/test"
         assert headers["X-Tenant-Id"] == "bard-storage"
+        assert session.post.await_args.kwargs["url"] == Endpoint.UPLOAD
+
+    async def test_upload_uses_init_upload_url(self):
+        response = MagicMock(spec=Response)
+        response.status_code = 200
+        response.text = "/contrib_service/test"
+        session = MagicMock(spec=AsyncSession)
+        session.post = AsyncMock(return_value=response)
+
+        await upload_file(
+            b"hello",
+            client=session,
+            push_id="feeds/test",
+            upload_base_url="https://push.clients6.google.com/custom/upload/",
+        )
+
+        assert session.post.await_args is not None
+        assert (
+            session.post.await_args.kwargs["url"]
+            == "https://push.clients6.google.com/custom/upload/"
+        )
 
     async def test_forbidden_status_from_upload_is_not_auth_error(self):
         response = MagicMock(spec=Response)

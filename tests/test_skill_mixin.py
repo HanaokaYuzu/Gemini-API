@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from curl_cffi.requests import Response
 
 from gemini_webapi import GeminiClient
+from gemini_webapi.components.skill_mixin import _skill_upload_url
 from gemini_webapi.constants import GRPC, AccountStatus
 from gemini_webapi.exceptions import APIError, AuthError
 from gemini_webapi.types import Skill, SkillJar
@@ -27,6 +28,20 @@ def _skill_markdown(archive: bytes) -> str:
 
 
 class TestSkillMixin(unittest.IsolatedAsyncioTestCase):
+    def test_skill_upload_url_matches_web_config(self):
+        fallback = "https://contribution.usercontent.google.com/upload?upload_schema=agent_skills"
+        assert _skill_upload_url("https://push.clients6.google.com/upload/") == fallback
+        assert _skill_upload_url(None) == fallback
+        assert (
+            _skill_upload_url("https://contribution-qw.usercontent.google.com/")
+            == "https://contribution-qw.usercontent.google.com/upload?upload_schema=agent_skills"
+        )
+        assert (
+            _skill_upload_url("https://contribution-rt.usercontent.google.com/x")
+            == "https://contribution-rt.usercontent.google.com/upload?upload_schema=agent_skills"
+        )
+        assert _skill_upload_url("https://contribution-other.usercontent.google.com/") == fallback
+
     async def test_fetch_skills_parses_list_and_uses_live_rpc(self):
         body = [[["skill_1", "My Skill", "Description", "Instructions", True]]]
         batch = AsyncMock(return_value=_rpc_response(GRPC.LIST_MANAGED_SKILLS, body))

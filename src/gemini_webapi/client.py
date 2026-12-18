@@ -68,6 +68,7 @@ from .types import (
 )
 from .types.thinking import ThinkingLevel, thinking_level_field
 from .utils import (
+    RotationSettings,
     clear_cookies_cache,
     extract_citations,
     extract_cookie_value,
@@ -124,6 +125,7 @@ _MODEL_VERSION_PREFIX_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)?-")
 # activity-triggered syncs to at most one every 10 seconds.
 _ACTIVITY_SYNC_INTERVAL = 300.0
 _ACTIVITY_SYNC_MIN_INTERVAL = 10.0
+_DEFAULT_REFRESH_INTERVAL = 600.0
 
 
 def _is_trusted_https_url(url: str, host_suffixes: tuple[str, ...]) -> bool:
@@ -307,13 +309,14 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
         "process_session_base_url",
         "proxy",
         "push_id",
-        "refresh_interval",
         "refresh_task",
+        "rotation_settings",
         "server_token",
         "session_id",
         "skill_push_id",
         "timeout",
         "timezone",
+        "upload_base_url",
         "verbose",
         "watchdog_timeout",
     ]
@@ -350,6 +353,8 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
         self.skill_push_id: str | None = None
         self.obfuscated_gaia_id: str | None = None
         self.process_session_base_url: str | None = None
+        self.upload_base_url: str | None = None
+        self.rotation_settings: RotationSettings | None = None
         self.build_label: str | None = None
         self.session_id: str | None = None
         self.language: str = DEFAULT_LANGUAGE
@@ -362,7 +367,6 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
         self.close_delay: float = 450
         self.close_task: Task | None = None
         self.auto_refresh: bool = True
-        self.refresh_interval: float = 600
         self.refresh_task: Task | None = None
         self.watchdog_timeout: float = 120  # seconds before declaring a zombie stream
         self.impersonate: BrowserTypeLiteral = BROWSER_TYPE
@@ -455,7 +459,6 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
         auto_close: bool = False,
         close_delay: float = 450,
         auto_refresh: bool = True,
-        refresh_interval: float = 600,
         watchdog_timeout: float = 120,
         impersonate: BrowserTypeLiteral = BROWSER_TYPE,
         verbose: bool = False,
@@ -476,9 +479,6 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
             Time to wait before auto-closing the client in seconds. Effective only if `auto_close` is `True`.
         auto_refresh: `bool`, optional
             If `True`, will schedule tasks to automatically refresh cookies and tokens and maintain connection.
-        refresh_interval: `float`, optional
-            Time interval for background cookie and access token refresh in seconds.
-            Effective only if `auto_refresh` is `True`.
         watchdog_timeout: `float`, optional
             Timeout in seconds for shadow retry watchdog. If no data receives from stream but connection is active,
             client will retry automatically after this duration.
@@ -526,6 +526,8 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                 self.skill_push_id = init_session.skill_push_id
                 self.obfuscated_gaia_id = init_session.obfuscated_gaia_id
                 self.process_session_base_url = init_session.process_session_base_url
+                self.upload_base_url = init_session.upload_base_url
+                self.rotation_settings = init_session.rotation_settings
                 self.build_label = init_session.build_label
                 self.session_id = init_session.session_id
                 self._model_slugs = list(init_session.model_slugs)
@@ -553,7 +555,6 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                     await self.reset_close_task()
 
                 self.auto_refresh = auto_refresh
-                self.refresh_interval = refresh_interval
 
                 await self._init_rpc()
                 if botguard_warmup is not None:
@@ -697,16 +698,12 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                 logger.warning(f"Unexpected error in activity watchdog: {e}")
 
     async def start_auto_refresh(self) -> None:
-        """Start the background task to automatically refresh cookies with random jitter.
-
-        Adds ±15 seconds of random jitter to the refresh interval to prevent synchronized
-        background tasks. The final interval is clamped to a minimum of 60 seconds.
-        """
-        self.refresh_interval = max(self.refresh_interval, 60)
+        """Refresh cookies on the web app schedule: immediate, 0-1s jitter, backoff on failure."""
+        interval = _DEFAULT_REFRESH_INTERVAL
+        delay = random.uniform(0, 1)
 
         while self._running:
-            jitter = random.uniform(-15, 15)
-            await asyncio.sleep(max(60, self.refresh_interval + jitter))
+            await asyncio.sleep(delay)
 
             if not self._running:
                 break
@@ -721,19 +718,26 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
             try:
                 async with self._lock:
                     # Refresh all cookies in the background to keep the session alive.
-                    new_1psidts = await rotate_1psidts(
+                    new_1psidts, server_interval = await rotate_1psidts(
                         self._live_client,
                         base_psid=self._base_psid,
                         verbose=self.verbose,
                         cache_key=self._cache_key,
+                        rotation_settings=self.rotation_settings,
                     )
 
-                    if not new_1psidts:
-                        logger.warning(
-                            "Rotation response did not contain a __Secure-1PSIDTS. "
-                            "The current cookies may have been invalidated by the server. "
-                            "Retrying in next interval."
-                        )
+                interval = (
+                    max(60, server_interval)
+                    if server_interval is not None
+                    else _DEFAULT_REFRESH_INTERVAL
+                )
+
+                if not new_1psidts:
+                    logger.warning(
+                        "Rotation response did not contain a __Secure-1PSIDTS. "
+                        "The current cookies may have been invalidated by the server. "
+                        "Retrying in next interval."
+                    )
             except asyncio.CancelledError:
                 raise
             except AuthError:
@@ -744,9 +748,12 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                     "Retrying in next interval."
                 )
             except Exception as e:
+                interval = max(60, interval * 2)
                 logger.warning(
-                    f"Unexpected error while refreshing cookies: {e}. Retrying in next interval."
+                    f"Unexpected error while refreshing cookies: {e}. Retrying in {interval:g}s."
                 )
+
+            delay = interval + random.uniform(0, 1)
 
     def _parse_rpc_results(self, response_text: str, target_id: str) -> Iterator[Any]:
         """Extract parts from a batch response and yield only those matching the target RPC ID."""
@@ -1925,6 +1932,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                             push_id=self.push_id,
                             verbose=self.verbose,
                             client_pctx=self.client_pctx,
+                            upload_base_url=self.upload_base_url,
                         )
                         for file in files
                     )
@@ -2116,6 +2124,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                             push_id=self.push_id,
                             verbose=self.verbose,
                             client_pctx=self.client_pctx,
+                            upload_base_url=self.upload_base_url,
                         )
                         for file in files
                     )

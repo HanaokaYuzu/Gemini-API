@@ -25,6 +25,7 @@ from .parsing import (
     StreamingFrameParser,
 )
 from .rotate_1psidts import (
+    RotationSettings,
     clear_cookies_cache,
     extract_cookie_value,
     get_cookies_cache_path,

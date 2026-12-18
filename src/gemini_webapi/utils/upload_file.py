@@ -71,6 +71,7 @@ async def upload_file(
     filename: str | None = None,
     verbose: bool = False,
     client_pctx: str | None = None,
+    upload_base_url: str | None = None,
 ) -> str:
     """Upload a file to Google's server and return its identifier.
 
@@ -88,6 +89,8 @@ async def upload_file(
         If `True`, will print more infomation in logs.
     client_pctx: `str`, optional
         Value for the X-Client-Pctx header.
+    upload_base_url: `str`, optional
+        Upload base URL from the init page, defaulting to the web client fallback.
 
     Returns
     -------
@@ -133,6 +136,7 @@ async def upload_file(
     )
 
     try:
+        upload_url = upload_base_url or Endpoint.UPLOAD
         request_headers = {
             **Headers.REFERER.value,
             **Headers.UPLOAD.value,
@@ -142,14 +146,14 @@ async def upload_file(
             request_headers["X-Client-Pctx"] = client_pctx
 
         response = await client.post(
-            url=Endpoint.UPLOAD,
+            url=upload_url,
             headers=request_headers,
             multipart=mime_part,
             allow_redirects=True,
         )
         if verbose:
             logger.debug(
-                f"HTTP Request: POST {Endpoint.UPLOAD} [{response.status_code}] (HTTP/{format_http_version(response.http_version)})"
+                f"HTTP Request: POST {upload_url} [{response.status_code}] (HTTP/{format_http_version(response.http_version)})"
             )
         if response.status_code == 401:
             raise AuthError(f"File upload authentication failed with status {response.status_code}")

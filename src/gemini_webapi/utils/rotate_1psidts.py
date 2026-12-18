@@ -1,13 +1,16 @@
 import asyncio
 import contextlib
 import hashlib
+import json
 import os
+import re
 import stat
 import tempfile
 import time
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
+from urllib.parse import urlencode, urlsplit
 
 import msgspec
 from curl_cffi.requests import AsyncSession, Cookies
@@ -25,6 +28,7 @@ from gemini_webapi.exceptions import AuthError
 
 from .atomic import atomic_write_bytes
 from .logger import logger
+from .parsing import extract_json_from_response
 
 
 def extract_cookie_value(cookies: Cookies, name: str) -> str | None:
@@ -205,43 +209,150 @@ def get_cookies_cache_path(
     )
 
 
+_GEMINI_ORIGIN = f"{urlsplit(Endpoint.INIT).scheme}://{urlsplit(Endpoint.INIT).netloc}"
+_GBAR_CONFIG_MARKER_RE = re.compile(r"gbar_\s*=\s*\{\s*CONFIG\s*:\s*")
+_ROTATE_PAGE_INIT_RE = re.compile(
+    r"""init\(\s*(?P<quote>['"])(?P<token>[^'"]+)(?P=quote)\s*,"""
+    r"""\s*(?P<og_pid>-?[0-9]+(?:\.[0-9]+)?)\s*,"""
+    r"""\s*(?:-?[0-9]+(?:\.[0-9]+)?)\s*,\s*(?:-?[0-9]+(?:\.[0-9]+)?)\s*,"""
+    r"""\s*(?P<interval>-?[0-9]+(?:\.[0-9]+)?)\s*\)"""
+)
+
+
+class RotationSettings(NamedTuple):
+    page_url: str = Endpoint.ROTATE_COOKIES_PAGE
+    og_pid: int = 0
+    rot: int = 0
+    exp_id: int = 0
+
+
+class _RotationContext(NamedTuple):
+    page_url: str
+    og_pid: int
+    token: str
+    interval: float
+
+
+def _as_int(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return None
+
+
+def _field(value: Any, index: int) -> Any:
+    return value[index] if isinstance(value, list) and len(value) > index else None
+
+
+def _parse_rotation_settings(text: str) -> RotationSettings | None:
+    """Extract rotation URL and parameters from the init page's gbar CONFIG JSON."""
+    marker = _GBAR_CONFIG_MARKER_RE.search(text)
+    if marker is None:
+        return None
+    try:
+        config, _ = json.JSONDecoder().raw_decode(text, marker.end())
+    except json.JSONDecodeError:
+        return None
+    config0 = _field(config, 0)
+    product = _field(config0, 0)
+    rotate = _field(config0, 23)
+    page = _field(rotate, 0)
+    page_url = _field(page, 3)
+    og_pid = _as_int(_field(product, 5))
+    rot = _as_int(_field(rotate, 1))
+    exp_id = _as_int(_field(rotate, 5))
+    if (
+        not isinstance(page_url, str)
+        or not page_url
+        or og_pid is None
+        or rot is None
+        or exp_id is None
+    ):
+        return None
+    return RotationSettings(page_url=page_url, og_pid=og_pid, rot=rot, exp_id=exp_id)
+
+
+def _rotation_request(settings: RotationSettings) -> tuple[str, dict[str, str]]:
+    params = {
+        "og_pid": str(settings.og_pid),
+        "rot": str(settings.rot),
+        "origin": _GEMINI_ORIGIN,
+        "exp_id": str(settings.exp_id),
+    }
+    return f"{settings.page_url}?{urlencode(params)}", params
+
+
+def _parse_rotation_interval(text: Any) -> float | None:
+    """Extract the next rotation interval from a RotateCookies response body."""
+    if not isinstance(text, str):
+        return None
+    try:
+        payload = extract_json_from_response(text)
+    except (TypeError, ValueError):
+        return None
+    for item in payload:
+        if (
+            isinstance(item, list)
+            and len(item) >= 2
+            and item[0] == "identity.hfcr"
+            and isinstance(item[1], (int, float))
+            and not isinstance(item[1], bool)
+        ):
+            return max(60.0, float(item[1]))
+    return None
+
+
+async def _get_rotation_context(
+    client: AsyncSession,
+    verbose: bool,
+    settings: RotationSettings,
+) -> _RotationContext:
+    context = getattr(client, "_rotation_context", None)
+    if isinstance(context, _RotationContext):
+        return context
+
+    page_url, params = _rotation_request(settings)
+    response = await client.get(
+        settings.page_url,
+        params=params,
+        headers=Headers.ROTATE_COOKIES_PAGE.value,
+    )
+    if verbose:
+        logger.debug(
+            f"HTTP Request: GET {page_url} [{response.status_code}] (HTTP/{format_http_version(response.http_version)})"
+        )
+    if response.status_code == 401:
+        raise AuthError(f"Cookie rotation page failed with status {response.status_code}")
+    response.raise_for_status()
+    text = response.text if isinstance(response.text, str) else ""
+    match = _ROTATE_PAGE_INIT_RE.search(text)
+    if not match:
+        raise ValueError("RotateCookiesPage did not contain init parameters.")
+    context = _RotationContext(
+        page_url=page_url,
+        og_pid=int(float(match.group("og_pid"))),
+        token=match.group("token"),
+        interval=max(60.0, float(match.group("interval"))),
+    )
+    setattr(client, "_rotation_context", context)  # noqa: B010
+    return context
+
+
 async def rotate_1psidts(
     client: AsyncSession,
     base_psid: str | None = None,
     verbose: bool = False,
     cache_key: str | None = None,
-) -> str | None:
-    """Refresh the __Secure-1PSIDTS cookie and store the refreshed cookie value in cache file.
-
-    Parameters
-    ----------
-    client : `curl_cffi.requests.AsyncSession`
-        The shared async session to use for the request.
-    base_psid : `str`, optional
-        The base __Secure-1PSID used to pin the cache file across rotations.
-    verbose: `bool`, optional
-        If `True`, will print more infomation in logs.
-    cache_key : `str`, optional
-        Stable cache identity used instead of ``base_psid`` (for browser-imported cookies).
-
-    Returns
-    -------
-    `str | None`
-        New value of the __Secure-1PSIDTS cookie if rotation was successful.
-
-    Raises
-    ------
-    `gemini_webapi.AuthError`
-        If request failed with 401 Unauthorized.
-    `curl_cffi.requests.exceptions.HTTPError`
-        If request failed with other status codes.
-
-    """
+    rotation_settings: RotationSettings | None = None,
+) -> tuple[str | None, float | None]:
+    """Refresh the __Secure-1PSIDTS cookie and return it with the server rotation interval."""
     path = get_cookies_cache_path(
         client.cookies, base_psid=base_psid, verbose=verbose, cache_key=cache_key
     )
     if path is None:
-        return None
+        return None, None
 
     lock = _CacheFileLock(path)
     await asyncio.to_thread(lock.acquire)
@@ -252,31 +363,47 @@ async def rotate_1psidts(
                 _apply_cached_entries(client.cookies, entries)
             if verbose:
                 logger.debug("Rotation skipped, cache is still fresh (< 60s).")
-            return extract_cookie_value(client.cookies, COOKIE_1PSIDTS)
+            return extract_cookie_value(client.cookies, COOKIE_1PSIDTS), None
 
+        context = await _get_rotation_context(
+            client,
+            verbose=verbose,
+            settings=rotation_settings or RotationSettings(),
+        )
+        headers = {
+            **Headers.ROTATE_COOKIES.value,
+            "Referer": context.page_url,
+        }
+        page = urlsplit(context.page_url)
+        rotate_url = (
+            f"{page.scheme}://{page.netloc}/RotateCookies"
+            if page.scheme and page.netloc
+            else Endpoint.ROTATE_COOKIES
+        )
         response = await client.post(
-            url=Endpoint.ROTATE_COOKIES,
-            headers=Headers.ROTATE_COOKIES.value,
-            data='[000,"-0000000000000000000"]',
+            url=rotate_url,
+            headers=headers,
+            data=msgspec.json.encode([context.og_pid, context.token]).decode("utf-8"),
         )
         if verbose:
             logger.debug(
-                f"HTTP Request: POST {Endpoint.ROTATE_COOKIES} [{response.status_code}] (HTTP/{format_http_version(response.http_version)})"
+                f"HTTP Request: POST {rotate_url} [{response.status_code}] (HTTP/{format_http_version(response.http_version)})"
             )
         if response.status_code == 401:
             _remove_cache_file(path, verbose=verbose)
             raise AuthError(f"Cookie rotation failed with status {response.status_code}")
         response.raise_for_status()
 
+        rotation_interval = _parse_rotation_interval(getattr(response, "text", None))
         _save_cookies_unlocked(client.cookies, path, verbose=verbose)
         if new_1psidts := extract_cookie_value(client.cookies, COOKIE_1PSIDTS):
-            return new_1psidts
+            return new_1psidts, rotation_interval
 
         cookie_names = [c.name for c in client.cookies.jar]
         logger.debug(
             f"Rotation completed but __Secure-1PSIDTS not found. Response cookies: {cookie_names}"
         )
-        return None
+        return None, rotation_interval
     finally:
         lock.release()
 

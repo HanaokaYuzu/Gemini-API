@@ -27,6 +27,19 @@ if TYPE_CHECKING:
 
 _SKILL_SLUG_INVALID_RE = re.compile(r"[^a-z0-9]+")
 _SKILL_UPLOAD_HOST_SUFFIXES = ("google.com", "googleusercontent.com")
+_SKILL_UPLOAD_ALT_HOSTS = (
+    "contribution-qw.usercontent.google.com",
+    "contribution-rt.usercontent.google.com",
+)
+
+
+def _skill_upload_url(upload_base_url: str | None) -> str:
+    """Resolve the skill upload URL the way the web client does."""
+    base = upload_base_url or ""
+    for host in _SKILL_UPLOAD_ALT_HOSTS:
+        if base.startswith(f"https://{host}/"):
+            return f"https://{host}/upload?upload_schema=agent_skills"
+    return f"{Endpoint.SKILL_UPLOAD}?upload_schema=agent_skills"
 
 
 def _validated_skill_upload_url(upload_url: str) -> str:
@@ -143,6 +156,7 @@ class SkillMixin:
         push_id: str
         client_pctx: str | None
         skill_push_id: str | None
+        upload_base_url: str | None
 
         @property
         def _live_client(self) -> "AsyncSession": ...
@@ -234,7 +248,7 @@ class SkillMixin:
     async def _upload_skill_archive(self, filename: str, archive: bytes) -> str:
         """Upload a skill archive and return its contribution path."""
         start = await self._live_client.post(
-            Endpoint.SKILL_UPLOAD,
+            _skill_upload_url(self.upload_base_url),
             headers={
                 **self._skill_upload_headers(),
                 "X-Goog-Upload-Protocol": "resumable",
