@@ -357,17 +357,94 @@ class ProcessSessionClient:
         is_deep_research = bool(media_selection and media_selection.tool == MediaTool.DEEP_RESEARCH)
         prompt_in_meta = bool((media_selection and media_selection.prompt_in_meta) or edit)
 
-        flags: dict[int, Any] = {1: 1, 5: 1}
-        if media_selection and media_selection.flag is not None:
-            flags[3] = bytes([media_selection.flag])
-
         app_info = {
             1: 1,
             2: model.model_id,
             3: self.language,
             4: request_id,
-            5: flags,
+            5: self._conversation_flags(media_selection),
         }
+        conversation = {
+            1: self._conversation_meta(
+                prompt_in_meta=prompt_in_meta,
+                prompt=prompt,
+                attachments=attachments,
+                is_deep_research=is_deep_research,
+                media_selection=media_selection,
+            ),
+            2: {1: self.language},
+            7: {1: 0},
+            8: 1,
+            11: 1,
+            12: 0,
+            16: {7: b"\x9b\x04"},
+            19: 0,
+            23: {8: self._conversation_flags(media_selection)},
+            28: 1,
+            31: bytes([4, 52, 27, 28, 48, 16, 19, 12, 41]),
+            42: {1: 1 if self.memory_options_enabled else 2},
+            50: media_selection.mode if media_selection else (40 if task_mode else 0),
+            54: 0,
+            60: request_id,
+            62: b"",
+            69: 1,
+            92: 1 if self.auto_model_selection_enabled else 0,
+            97: 0,
+            99: 1,
+        }
+        self._apply_conversation_features(
+            conversation,
+            model,
+            cid=cid,
+            temporary=temporary,
+            thinking_level=thinking_level,
+            task_mode=task_mode,
+            edit=edit,
+            is_deep_research=is_deep_research,
+            media_selection=media_selection,
+        )
+        conversation[4] = botguard_response or context_token
+        conversation[5] = botguard_salt or secrets.token_hex(16)
+        self._apply_turn_reference(
+            conversation,
+            cid=cid,
+            turn_index=turn_index,
+            conversation_token=conversation_token,
+            edit=edit,
+            task_mode=task_mode,
+            edit_parent_rid=edit_parent_rid,
+            edit_parent_rcid=edit_parent_rcid,
+        )
+
+        message = {
+            1: {
+                1: app_info,
+                2: 0,
+                8: {
+                    5: {1: conversation, 4: 1},
+                },
+            }
+        }
+        return encode_message(message)
+
+    @staticmethod
+    def _conversation_flags(
+        media_selection: ResolvedMediaSelection | None,
+    ) -> dict[int, Any]:
+        flags: dict[int, Any] = {1: 1, 5: 1}
+        if media_selection and media_selection.flag is not None:
+            flags[3] = bytes([media_selection.flag])
+        return flags
+
+    @staticmethod
+    def _conversation_meta(
+        *,
+        prompt_in_meta: bool,
+        prompt: str,
+        attachments: list[dict[str, str]] | None,
+        is_deep_research: bool,
+        media_selection: ResolvedMediaSelection | None,
+    ) -> dict[int, Any]:
         conversation_meta: dict[int, Any] = {1: b"", 2: 0, 7: 0}
         if prompt_in_meta:
             conversation_meta[1] = prompt
@@ -385,31 +462,21 @@ class ProcessSessionClient:
                 11: 3,
             }
             conversation_meta[10] = {7: option_message}
-        mode_flags: dict[int, Any] = {1: 1, 5: 1}
-        if media_selection and media_selection.flag is not None:
-            mode_flags[3] = bytes([media_selection.flag])
-        conversation = {
-            1: conversation_meta,
-            2: {1: self.language},
-            7: {1: 0},
-            8: 1,
-            11: 1,
-            12: 0,
-            16: {7: b"\x9b\x04"},
-            19: 0,
-            23: {8: mode_flags},
-            28: 1,
-            31: bytes([4, 52, 27, 28, 48, 16, 19, 12, 41]),
-            42: {1: 1 if self.memory_options_enabled else 2},
-            50: media_selection.mode if media_selection else (40 if task_mode else 0),
-            54: 0,
-            60: request_id,
-            62: b"",
-            69: 1,
-            92: 1 if self.auto_model_selection_enabled else 0,
-            97: 0,
-            99: 1,
-        }
+        return conversation_meta
+
+    def _apply_conversation_features(
+        self,
+        conversation: dict[int, Any],
+        model: AvailableModel,
+        *,
+        cid: str,
+        temporary: bool,
+        thinking_level: str | None,
+        task_mode: bool,
+        edit: bool,
+        is_deep_research: bool,
+        media_selection: ResolvedMediaSelection | None,
+    ) -> None:
         if self.personal_context_disabled is not None:
             # Temporary chats never disable personal context.
             conversation[68] = 0 if temporary or not self.personal_context_disabled else 1
@@ -436,8 +503,19 @@ class ProcessSessionClient:
             conversation[56] = b""
         if model.mode_category:
             conversation[80] = model.mode_category
-        conversation[4] = botguard_response or context_token
-        conversation[5] = botguard_salt or secrets.token_hex(16)
+
+    @staticmethod
+    def _apply_turn_reference(
+        conversation: dict[int, Any],
+        *,
+        cid: str,
+        turn_index: int,
+        conversation_token: str,
+        edit: bool,
+        task_mode: bool,
+        edit_parent_rid: str,
+        edit_parent_rcid: str,
+    ) -> None:
         if edit:
             # Edit-prompt requests carry the conversation id in field 3 with
             # empty metadata containers, omit turn index 18, and mark the
@@ -456,17 +534,6 @@ class ProcessSessionClient:
                 conversation[84] = 1
             if cid:
                 conversation[72] = {1: cid, 8: conversation_token or {}}
-
-        message = {
-            1: {
-                1: app_info,
-                2: 0,
-                8: {
-                    5: {1: conversation, 4: 1},
-                },
-            }
-        }
-        return encode_message(message)
 
     def _prompt_payload(
         self,
@@ -602,6 +669,25 @@ class ProcessSessionClient:
             self.sid = None
             self.gsessionid = None
 
+    @staticmethod
+    def _stream_timeout(
+        *,
+        first: bool,
+        done_seen: bool,
+        first_frame_timeout: float,
+        idle_timeout: float,
+        last_progress: float,
+    ) -> float:
+        if done_seen:
+            # After the completion frame the server sends a trailing metadata
+            # frame carrying the conversation token. Give it a short grace
+            # window, then finish the WebChannel turn.
+            grace = min(3.0, idle_timeout)
+            return max(0.1, grace - (time.monotonic() - last_progress))
+        if first:
+            return first_frame_timeout
+        return max(0.1, idle_timeout - (time.monotonic() - last_progress))
+
     async def stream(
         self,
         *,
@@ -623,17 +709,13 @@ class ProcessSessionClient:
             last_seq = -1
             last_progress = time.monotonic()
             while True:
-                if done_seen:
-                    # After the completion frame the server sends a trailing
-                    # metadata frame carrying the conversation token. Give it a
-                    # short grace window, then finish the WebChannel turn.
-                    timeout = min(3.0, idle_timeout)
-                else:
-                    timeout = (
-                        first_frame_timeout
-                        if first
-                        else max(0.1, idle_timeout - (time.monotonic() - last_progress))
-                    )
+                timeout = self._stream_timeout(
+                    first=first,
+                    done_seen=done_seen,
+                    first_frame_timeout=first_frame_timeout,
+                    idle_timeout=idle_timeout,
+                    last_progress=last_progress,
+                )
                 try:
                     chunk = await asyncio.wait_for(chunk_iterator.__anext__(), timeout=timeout)
                 except StopAsyncIteration:
@@ -684,18 +766,30 @@ class ProcessSessionClient:
                     yield event
                     if event.done:
                         done_seen = True
-                    # The web frontend waits for the trailing metadata frame
-                    # after ``done`` (which carries the next conversation
-                    # token) before sending its end frame, so its AID is the
-                    # latest received frame id.
-                    if done_seen and event.conversation_token and not self._end_sent:
-                        try:
-                            await self.send_end()
-                        except AuthError:
-                            raise
-                        except Exception as exc:
-                            if self.verbose:
-                                logger.debug(f"processSession end frame failed: {exc}")
+                    if done_seen and await self._complete_turn_if_ready(event):
+                        return
+
+    async def _complete_turn_if_ready(self, event: ProcessSessionEvent) -> bool:
+        """Send the end frame after done+token, then terminate like the web UI."""
+        if not event.conversation_token:
+            return False
+        if not self._end_sent:
+            try:
+                await self.send_end()
+            except AuthError:
+                raise
+            except Exception as exc:
+                if self.verbose:
+                    logger.debug(f"processSession end frame failed: {exc}")
+        if not self._end_sent:
+            return False
+        # The web frontend waits for the trailing metadata frame after ``done``
+        # (carrying the next conversation token), sends the end frame, and then
+        # terminates the WebChannel as soon as it is acknowledged. The
+        # long-poll GET stays open until terminate is sent, so waiting for
+        # another chunk here only burns the grace timeout.
+        await self._finish_stream()
+        return True
 
     async def _finish_stream(self) -> None:
         """Finish the turn the way the web UI does: end frame, then terminate.

@@ -999,6 +999,7 @@ class TestInitLifecycle(unittest.IsolatedAsyncioTestCase):
                 "_init_rpc",
                 AsyncMock(side_effect=APIError("Batch execution failed", status_code=400)),
             ),
+            patch.object(GeminiClient, "_start_botguard_warmup", return_value=None),
             patch("gemini_webapi.client.save_cookies") as save,
         ):
             raised: APIError | None = None
@@ -1039,6 +1040,7 @@ class TestInitLifecycle(unittest.IsolatedAsyncioTestCase):
                 "_init_rpc",
                 AsyncMock(side_effect=AuthError("denied")),
             ),
+            patch.object(GeminiClient, "_start_botguard_warmup", return_value=None),
         ):
             try:
                 await client.init(auto_refresh=False)
@@ -1058,6 +1060,7 @@ class TestInitLifecycle(unittest.IsolatedAsyncioTestCase):
                 AsyncMock(return_value=_init_session(language="vi")),
             ),
             patch.object(GeminiClient, "_init_rpc", AsyncMock()),
+            patch.object(GeminiClient, "_start_botguard_warmup", return_value=None),
         ):
             await client.init(auto_refresh=False, language="en")
 
@@ -1072,11 +1075,37 @@ class TestInitLifecycle(unittest.IsolatedAsyncioTestCase):
                 AsyncMock(return_value=_init_session()),
             ) as fetch,
             patch.object(GeminiClient, "_init_rpc", AsyncMock()),
+            patch.object(GeminiClient, "_start_botguard_warmup", return_value=None),
         ):
             await client.init(auto_refresh=False, timeout=12.5)
 
         assert fetch.call_args.kwargs["timeout"] == 12.5
         await client.close()
+
+    async def test_init_starts_botguard_before_first_request(self):
+        client = GeminiClient(cookies="__Secure-1PSID=psid")
+        provider = MagicMock()
+        provider.available = True
+        provider.start = AsyncMock()
+        provider.close = AsyncMock()
+
+        def ensure_botguard():
+            client._botguard = provider
+            return provider
+
+        with (
+            patch(
+                "gemini_webapi.client.get_access_token",
+                AsyncMock(return_value=_init_session()),
+            ),
+            patch.object(GeminiClient, "_init_rpc", AsyncMock()),
+            patch.object(GeminiClient, "_ensure_botguard", side_effect=ensure_botguard),
+        ):
+            await client.init(auto_refresh=False)
+
+        provider.start.assert_awaited_once()
+        await client.close()
+        provider.close.assert_awaited_once()
 
     async def test_the_running_retry_does_not_re_enter_init(self):
         class FakeClient:

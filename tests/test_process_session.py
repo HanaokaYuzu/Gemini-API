@@ -994,6 +994,59 @@ class TestProcessSessionStreamTimeouts(unittest.IsolatedAsyncioTestCase):
         assert raised.retryable is True
         assert "timed out" in str(raised)
 
+    async def test_stream_finishes_immediately_after_done_and_token(self):
+        class HangingAfterFramesResponse(_FakeStreamResponse):
+            def aiter_content(self):
+                async def gen():
+                    for chunk in self.chunks:
+                        yield chunk
+                    await asyncio.sleep(10)
+                    yield b""
+
+                return gen()
+
+        client = MagicMock(spec=AsyncSession)
+        jar = Cookies()
+        jar.set("SAPISID", "sapisid", domain=".google.com", secure=True)
+        client.cookies = jar
+        session = ProcessSessionClient(
+            client,
+            language="en",
+            build_label="build",
+            server_token="server-token",
+            api_key="api-key",
+            process_session_base_url="https://geminiweb-pa.clients6.google.com",
+        )
+        session.sid = "SID"
+        session.gsessionid = "gsession"
+        session._closed = False
+        response = MagicMock()
+        response.status_code = 200
+        response.text = "8\n[0,0,7]\n"
+        session.client.post = AsyncMock(return_value=response)
+        done_payload = encode_message(
+            {2: {7: {1: {4: {4: {5: {1: "rc_1", 2: {1: "4"}, 9: {1: 2}}}}}}}}
+        )
+        token_payload = encode_message(
+            {2: {7: {1: {4: {4: {2: {1: "c_1", 2: "r_1"}, 26: "AwAAAAAAAAAQtok"}}}}}}
+        )
+        frame1 = json.dumps([[10, [base64.b64encode(done_payload).decode()]]]).encode()
+        frame2 = json.dumps([[11, [base64.b64encode(token_payload).decode()]]]).encode()
+        chunk = f"{len(frame1)}\n".encode() + frame1 + f"{len(frame2)}\n".encode() + frame2
+        session.open_stream = AsyncMock(
+            return_value=_FakeStreamContext(HangingAfterFramesResponse([chunk]))
+        )
+
+        async def collect():
+            return [event async for event in session.stream(idle_timeout=5.0)]
+
+        events = await asyncio.wait_for(collect(), timeout=1.0)
+        assert [event.seq for event in events] == [10, 11]
+        calls = session.client.post.await_args_list
+        assert len(calls) == 2
+        assert calls[0].kwargs["data"]["ofs"] == "2"
+        assert calls[1].kwargs["params"]["TYPE"] == "terminate"
+
     async def test_end_frame_auth_error_is_not_swallowed(self):
         client = MagicMock(spec=AsyncSession)
         client.cookies = Cookies()

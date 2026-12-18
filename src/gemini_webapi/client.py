@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import io
 import mimetypes
 import os
@@ -260,6 +261,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
         "_auto_model_selection_enabled",
         "_base_psid",
         "_botguard",
+        "_botguard_warmup_task",
         "_cache_key",
         "_cookie_snapshot",
         "_cookie_source",
@@ -377,6 +379,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
         self._auto_model_selection_enabled = False
         self._process_session: ProcessSessionClient | None = None
         self._botguard: BotGuardProvider | None = None
+        self._botguard_warmup_task: Task | None = None
         self._ps_lock = asyncio.Lock()
         self._lock = asyncio.Lock()
         self._extra_quota: dict[str, Any] | None = None
@@ -534,6 +537,9 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                 self._auto_model_selection_enabled = False
                 self._process_session = None
                 self._usage_query_signature = None
+                self._botguard_warmup_task = None
+
+                botguard_warmup = self._start_botguard_warmup()
 
                 self.timeout = timeout
                 self.auto_close = auto_close
@@ -545,6 +551,8 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                 self.refresh_interval = refresh_interval
 
                 await self._init_rpc()
+                if botguard_warmup is not None:
+                    await botguard_warmup
                 self._cookie_snapshot = self._google_cookie_values()
                 self._running = True
 
@@ -604,17 +612,13 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
             self.activity_task.cancel()
             self.activity_task = None
 
+        await self._close_botguard()
         if self.client:
             if self._process_session:
                 try:
                     await self._process_session.close()
                 finally:
                     self._process_session = None
-            if self._botguard:
-                try:
-                    await self._botguard.close()
-                finally:
-                    self._botguard = None
             self._cookies.update(self.client.cookies)
             await self.client.close()
             self.client = None
@@ -1416,6 +1420,37 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
             )
         return self._botguard
 
+    async def _warm_botguard(self, botguard: BotGuardProvider) -> None:
+        try:
+            await botguard.start()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if self.verbose:
+                logger.debug(f"BotGuard prewarm failed: {exc}")
+
+    def _start_botguard_warmup(self) -> Task | None:
+        """Start the sidecar during init, like the web page loading its BotGuard VM."""
+        botguard = self._ensure_botguard()
+        if not botguard.available:
+            return None
+        self._botguard_warmup_task = asyncio.create_task(self._warm_botguard(botguard))
+        return self._botguard_warmup_task
+
+    async def _close_botguard(self) -> None:
+        warmup_task = self._botguard_warmup_task
+        self._botguard_warmup_task = None
+        if warmup_task:
+            if not warmup_task.done():
+                warmup_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await warmup_task
+        if self._botguard:
+            try:
+                await self._botguard.close()
+            finally:
+                self._botguard = None
+
     async def _generate_process_session(
         self,
         prompt: str,
@@ -1472,8 +1507,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                     # browser context. Volatile cookies (for example
                     # __Secure-1PSIDTS) are refreshed in place inside the
                     # sidecar so it does not restart on every query.
-                    await self._botguard.close()
-                    self._botguard = None
+                    await self._close_botguard()
                 botguard = self._ensure_botguard()
                 bg_response, bg_salt = await botguard.snapshot(
                     query_text=prompt,

@@ -162,6 +162,8 @@ class BotGuardProvider:
         self.snapshot_timeout = snapshot_timeout
         self._process: asyncio.subprocess.Process | None = None
         self._lock = asyncio.Lock()
+        self._start_lock = asyncio.Lock()
+        self._ready = False
         self._counter = 0
         self._stderr_task: asyncio.Task | None = None
 
@@ -171,69 +173,73 @@ class BotGuardProvider:
 
     async def start(self) -> None:
         """Start the sidecar and wait for its BotGuard VM to be ready."""
-        if self._process and self._process.returncode is None:
-            return
-        if not self.node:
-            raise RuntimeError(
-                "Node.js is required for BotGuard. Install Node.js and ensure `node` is on PATH."
+        async with self._start_lock:
+            if self._process and self._process.returncode is None and self._ready:
+                return
+            if self._process is not None:
+                await self._close_process()
+            if not self.node:
+                raise RuntimeError(
+                    "Node.js is required for BotGuard. Install Node.js and ensure `node` is on PATH."
+                )
+            if not _SIDECAR.is_file():
+                raise RuntimeError(f"BotGuard sidecar script not found: {_SIDECAR}")
+
+            env = os.environ.copy()
+            if self.chrome_path:
+                env["GEMINI_BOTGUARD_CHROME"] = self.chrome_path
+            if self.node_path:
+                existing = env.get("NODE_PATH", "")
+                env["NODE_PATH"] = (
+                    f"{self.node_path}{os.pathsep}{existing}" if existing else self.node_path
+                )
+
+            self._process = await asyncio.create_subprocess_exec(
+                self.node,
+                str(_SIDECAR),
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=env,
+                start_new_session=sys.platform != "win32",
             )
-        if not _SIDECAR.is_file():
-            raise RuntimeError(f"BotGuard sidecar script not found: {_SIDECAR}")
+            process = self._process
+            self._stderr_task = asyncio.create_task(self._drain_stderr())
+            assert process.stdin
+            assert process.stdout
+            init_message = {
+                "method": "init",
+                "cookie": self.cookie_header,
+                "proxy": self.proxy or "",
+                "url": self.page_url,
+                "locale": self.locale or "",
+                "timezone": self.timezone or "",
+                "userAgent": self.user_agent or "",
+            }
+            try:
+                process.stdin.write(msgspec.json.encode(init_message) + b"\n")
+                await process.stdin.drain()
+                line = await asyncio.wait_for(process.stdout.readline(), timeout=self.ready_timeout)
+            except (TimeoutError, BrokenPipeError, ConnectionResetError):
+                await self._close_process()
+                raise RuntimeError("BotGuard sidecar did not become ready in time") from None
 
-        env = os.environ.copy()
-        if self.chrome_path:
-            env["GEMINI_BOTGUARD_CHROME"] = self.chrome_path
-        if self.node_path:
-            existing = env.get("NODE_PATH", "")
-            env["NODE_PATH"] = (
-                f"{self.node_path}{os.pathsep}{existing}" if existing else self.node_path
-            )
+            if not line:
+                await self._close_process()
+                raise RuntimeError("BotGuard sidecar exited before becoming ready")
+            try:
+                payload = msgspec.json.decode(line)
+            except msgspec.DecodeError:
+                await self._close_process()
+                raise RuntimeError(f"Invalid BotGuard sidecar response: {line[:200]!r}") from None
 
-        self._process = await asyncio.create_subprocess_exec(
-            self.node,
-            str(_SIDECAR),
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            env=env,
-            start_new_session=sys.platform != "win32",
-        )
-        process = self._process
-        self._stderr_task = asyncio.create_task(self._drain_stderr())
-        assert process.stdin
-        assert process.stdout
-        init_message = {
-            "method": "init",
-            "cookie": self.cookie_header,
-            "proxy": self.proxy or "",
-            "url": self.page_url,
-            "locale": self.locale or "",
-            "timezone": self.timezone or "",
-            "userAgent": self.user_agent or "",
-        }
-        try:
-            process.stdin.write(msgspec.json.encode(init_message) + b"\n")
-            await process.stdin.drain()
-            line = await asyncio.wait_for(process.stdout.readline(), timeout=self.ready_timeout)
-        except (TimeoutError, BrokenPipeError, ConnectionResetError):
-            await self.close()
-            raise RuntimeError("BotGuard sidecar did not become ready in time") from None
+            if not payload.get("ready"):
+                await self._close_process()
+                raise RuntimeError(f"BotGuard sidecar failed to initialize: {payload.get('error')}")
 
-        if not line:
-            await self.close()
-            raise RuntimeError("BotGuard sidecar exited before becoming ready")
-        try:
-            payload = msgspec.json.decode(line)
-        except msgspec.DecodeError:
-            await self.close()
-            raise RuntimeError(f"Invalid BotGuard sidecar response: {line[:200]!r}") from None
-
-        if not payload.get("ready"):
-            await self.close()
-            raise RuntimeError(f"BotGuard sidecar failed to initialize: {payload.get('error')}")
-
-        if self.verbose:
-            logger.debug("BotGuard sidecar ready.")
+            self._ready = True
+            if self.verbose:
+                logger.debug("BotGuard sidecar ready.")
 
     async def _drain_stderr(self) -> None:
         process = self._process
@@ -257,8 +263,7 @@ class BotGuardProvider:
     ) -> tuple[str, str]:
         """Return ``(botguard_response, botguard_salt)`` for one request."""
         async with self._lock:
-            if not self._process or self._process.returncode is not None:
-                await self.start()
+            await self.start()
             process = self._process
             assert process
             assert process.stdin
@@ -328,7 +333,8 @@ class BotGuardProvider:
         with contextlib.suppress(Exception):
             await asyncio.wait_for(process.wait(), timeout=5)
 
-    async def close(self) -> None:
+    async def _close_process(self) -> None:
+        self._ready = False
         process = self._process
         self._process = None
         stderr_task = self._stderr_task
@@ -346,3 +352,7 @@ class BotGuardProvider:
             stderr_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await stderr_task
+
+    async def close(self) -> None:
+        async with self._start_lock:
+            await self._close_process()
