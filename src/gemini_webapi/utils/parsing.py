@@ -18,6 +18,8 @@ def get_clean_text(s: str) -> str:
         return ""
 
     s = s.removesuffix("\n```")
+    if "\\" not in s:
+        return s
 
     return _FLICKER_ESC_RE.sub("", s)
 

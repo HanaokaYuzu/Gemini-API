@@ -52,6 +52,7 @@ from gemini_webapi.utils.protobuf import encode_message, get_path, get_string, p
 _ORIGIN = "https://gemini.google.com"
 _PROCESS_SESSION_PATH = "/v1/processSession"
 _CONTEXT_TOKEN_LENGTH = 2600
+_PRINTABLE_WS_TRANSLATE = str.maketrans("", "", "\r\n\t")
 
 
 class WebChannelFrameParser:
@@ -61,33 +62,41 @@ class WebChannelFrameParser:
     """
 
     def __init__(self) -> None:
-        self.buffer = b""
+        self.buffer = bytearray()
 
     def feed(self, data: bytes) -> list[Any]:
-        self.buffer += data
+        self.buffer.extend(data)
+        buf = self.buffer
+        size = len(buf)
+        pos = 0
         frames: list[Any] = []
-        while True:
-            self.buffer = self.buffer.lstrip(b"\r\n\t ")
-            marker = self.buffer.find(b"\n")
+        while pos < size:
+            while pos < size and buf[pos] in (13, 10, 9, 32):
+                pos += 1
+            if pos >= size:
+                break
+            marker = buf.find(b"\n", pos)
             if marker == -1:
                 break
             try:
-                length = int(self.buffer[:marker])
+                length = int(buf[pos:marker])
             except ValueError:
                 # Unknown prefix (for example an anti-XSSI line). Drop the line.
-                self.buffer = self.buffer[marker + 1 :]
+                pos = marker + 1
                 continue
             start = marker + 1
             end = start + length
-            if end > len(self.buffer):
+            if end > size:
                 break
-            payload = self.buffer[start:end]
-            self.buffer = self.buffer[end:]
+            payload = bytes(buf[start:end])
+            pos = end
             try:
                 frames.append(msgspec.json.decode(payload))
             except msgspec.DecodeError:
                 if data:
                     logger.debug(f"Ignoring malformed WebChannel frame of {len(payload)} bytes.")
+        if pos:
+            del buf[:pos]
         return frames
 
 
@@ -785,9 +794,7 @@ class ProcessSessionClient:
             return False
         # The web frontend waits for the trailing metadata frame after ``done``
         # (carrying the next conversation token), sends the end frame, and then
-        # terminates the WebChannel as soon as it is acknowledged. The
-        # long-poll GET stays open until terminate is sent, so waiting for
-        # another chunk here only burns the grace timeout.
+        # terminates the WebChannel as soon as it is acknowledged.
         await self._finish_stream()
         return True
 
@@ -1172,21 +1179,29 @@ def _decode_payload_string(value: str, event: ProcessSessionEvent) -> None:
     except ValueError:
         return
 
-    if text := get_string(message, [2, 7, 1, 4, 4, 5, 2, 1]) or get_string(
-        message, [2, 7, 1, 4, 4, 27, 1, 2, 3]
-    ):
+    # Resolve the response container once; every field lookup below would
+    # otherwise re-parse the same nested protobuf bytes from the root message.
+    container = get_path(message, [2, 7, 1, 4, 4])
+    if not isinstance(container, dict):
+        event.raw = raw
+        return
+
+    candidate_message = get_path(container, [5])
+    text = get_string(candidate_message, [2, 1]) if isinstance(candidate_message, dict) else ""
+    if not text:
+        text = get_string(container, [27, 1, 2, 3])
+    if text:
         event.text = text
 
-    if model_id := get_string(message, [2, 7, 1, 4, 4, 40]):
+    if model_id := get_string(container, [40]):
         event.model_id = model_id
-    if model_name := get_string(message, [2, 7, 1, 4, 4, 43]):
+    if model_name := get_string(container, [43]):
         event.model_name = model_name
-    if conversation_token := get_string(message, [2, 7, 1, 4, 4, 26]):
+    if conversation_token := get_string(container, [26]):
         event.conversation_token = conversation_token
 
     # Candidate proto field 5 mirrors the JSPB candidate array. Convert it back
     # to that shape so the shared rich-content parsers work unchanged.
-    candidate_message = get_path(message, [2, 7, 1, 4, 4, 5])
     if isinstance(candidate_message, dict) and candidate_message:
         candidate = _candidate_to_jspb(candidate_message)
         event.candidate = candidate
@@ -1197,18 +1212,16 @@ def _decode_payload_string(value: str, event: ProcessSessionEvent) -> None:
 
     # Candidate field 9.1 is the completion status: 1 while streaming,
     # 2 when the turn is complete.
-    if get_path(message, [2, 7, 1, 4, 4, 5, 9, 1]) == 2:
+    if isinstance(candidate_message, dict) and get_path(candidate_message, [9, 1]) == 2:
         event.done = True
 
-    for path, attr in (
-        ([2, 7, 1, 4, 4, 2, 1], "cid"),
-        ([2, 7, 1, 4, 4, 2, 2], "rid"),
-        ([2, 7, 1, 4, 4, 5, 1], "rcid"),
-    ):
-        if found := get_string(message, path):
+    for path, attr in (([2, 1], "cid"), ([2, 2], "rid")):
+        if found := get_string(container, path):
             setattr(event, attr, found)
+    if isinstance(candidate_message, dict) and (found := get_string(candidate_message, [1])):
+        event.rcid = found
 
-    if progress := _extract_task_progress(message):
+    if progress := _extract_task_progress(message, container=container):
         event.task_progress = progress
 
     event.raw = raw
@@ -1242,9 +1255,15 @@ def _proto_text(value: Any) -> str:
     return ""
 
 
-def _extract_task_progress(message: dict[int, Any]) -> list[dict[str, Any]]:
+def _extract_task_progress(
+    message: dict[int, Any], *, container: dict[int, Any] | None = None
+) -> list[dict[str, Any]]:
     """Extract processSession streaming task progress from root field 7."""
-    progress = get_path(message, [2, 7, 1, 4, 4, 7])
+    if container is None:
+        container = get_path(message, [2, 7, 1, 4, 4])
+    if not isinstance(container, dict):
+        return []
+    progress = get_path(container, [7])
     if not isinstance(progress, dict):
         return []
     events: list[dict[str, Any]] = []
@@ -1411,9 +1430,15 @@ def _rich_content_to_jspb(rich: dict[int, Any]) -> list[Any]:
 
 
 def _candidate_to_jspb(candidate_message: dict[int, Any]) -> list[Any]:
-    candidate = _message_to_jspb(candidate_message, _CANDIDATE_SCHEMA)
     rich_raw = candidate_message.get(13)
-    if rich_raw is not None and (rich := _as_message(rich_raw)) is not None:
+    rich = _as_message(rich_raw) if rich_raw is not None else None
+    fields = candidate_message
+    if rich is not None:
+        # Field 13 is converted separately below; skip it in the generic pass
+        # so large rich-content payloads are not parsed twice.
+        fields = {number: value for number, value in candidate_message.items() if number != 13}
+    candidate = _message_to_jspb(fields, _CANDIDATE_SCHEMA)
+    if rich is not None:
         while len(candidate) <= 12:
             candidate.append(None)
         candidate[12] = _rich_content_to_jspb(rich)
@@ -1462,7 +1487,7 @@ def _jspb_value(value: Any) -> Any:
             text = raw.decode("utf-8")
         except UnicodeDecodeError:
             text = ""
-        if text and all(ch.isprintable() or ch in "\r\n\t" for ch in text):
+        if text and (text.isprintable() or text.translate(_PRINTABLE_WS_TRANSLATE).isprintable()):
             return text
         try:
             return _message_to_jspb(parse_message(raw))

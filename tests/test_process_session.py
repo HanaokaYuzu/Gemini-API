@@ -31,6 +31,7 @@ from gemini_webapi.utils.model_header import (
 from gemini_webapi.utils.parsing import StreamingFrameParser, get_clean_text
 from gemini_webapi.utils.process_session import (
     ProcessSessionClient,
+    WebChannelFrameParser,
     _candidate_to_jspb,
     _decode_frame,
     _extract_sid,
@@ -387,6 +388,8 @@ class TestProcessSessionParsing(unittest.TestCase):
         assert parser.feed(")]}'\n\n7\n[1") == []
         assert parser.feed(",2]\n") == [1, 2]
         assert get_clean_text("hello") == "hello"
+        assert get_clean_text("tail \\*bold") == "tail "
+        assert get_clean_text("line\n```") == "line"
 
     def test_bind_sid_is_extracted(self):
         text = '51\n[[0,["c","zGof3jzTxF8P-aDypeWF8w","",8,15,30000]]]\n'
@@ -556,6 +559,32 @@ class TestProcessSessionParsing(unittest.TestCase):
         assert parsed[0] == "HELLO"
         assert len(parsed[2]) == 1
         assert parsed[2][0].url == "https://example.com/a.png"
+
+    def test_webchannel_frame_parser_handles_chunked_and_prefixed_frames(self):
+        parts = [b"[1,2]", b"[3]"]
+        wire = b")]}'\n\n" + b"".join(f"{len(part)}\n".encode() + part for part in parts)
+        parser = WebChannelFrameParser()
+        frames = []
+        for offset in range(0, len(wire), 2):
+            frames.extend(parser.feed(wire[offset : offset + 2]))
+        assert frames == [[1, 2], [3]]
+        assert not parser.buffer
+
+        parser = WebChannelFrameParser()
+        assert parser.feed(b"3\n[3") == []
+        assert parser.feed(b"]") == [[3]]
+
+    def test_candidate_text_with_allowed_whitespace_survives(self):
+        text = "line1\r\nline2\tend"
+        payload = encode_message({2: {7: {1: {4: {4: {5: {1: "rc_ws", 2: {1: text}}}}}}}})
+
+        event = _decode_frame([[5, [base64.b64encode(payload).decode()]]])
+
+        assert event is not None
+        assert event.rcid == "rc_ws"
+        assert event.text == text
+        assert event.candidate is not None
+        assert event.candidate[1] == [text]
 
     def test_candidate_text_of_all_printable_proto_lengths_survives(self):
         client = GeminiClient()

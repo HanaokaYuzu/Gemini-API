@@ -1536,6 +1536,8 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                     prompt_payload=prompt_payload if prompt_in_meta else None,
                 )
                 stream_task_events: list[dict[str, Any]] = []
+                stream_progress: TaskProgress | None = None
+                stream_progress_count = 0
                 async for event in process_session.stream(
                     idle_timeout=min(self.timeout, self.watchdog_timeout),
                     first_frame_timeout=min(self.timeout, self.watchdog_timeout),
@@ -1601,17 +1603,20 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                         canvas_artifacts = []
                         task_progress = None
 
-                    stream_progress = TaskProgress.from_stream_events(stream_task_events)
-                    if task_progress is None:
-                        task_progress = stream_progress
-                    elif (
-                        stream_progress is not None
-                        and stream_progress.events
-                        and not task_progress.events
-                    ):
-                        # Keep the richer candidate payload when present, but
-                        # fill missing streaming events for intermediate deltas.
-                        task_progress = stream_progress
+                    if task_progress is None or not task_progress.events:
+                        if stream_task_events and len(stream_task_events) != stream_progress_count:
+                            stream_progress = TaskProgress.from_stream_events(stream_task_events)
+                            stream_progress_count = len(stream_task_events)
+                        if task_progress is None:
+                            task_progress = stream_progress
+                        elif (
+                            stream_progress is not None
+                            and stream_progress.events
+                            and not task_progress.events
+                        ):
+                            # Keep the richer candidate payload when present, but
+                            # fill missing streaming events for intermediate deltas.
+                            task_progress = stream_progress
 
                     if isinstance(chat, ChatSession) and rcid:
                         chat.metadata = [cid, rid, rcid]
