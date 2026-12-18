@@ -303,6 +303,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
         "kwargs",
         "language",
         "last_activity_time",
+        "obfuscated_gaia_id",
         "process_session_base_url",
         "proxy",
         "push_id",
@@ -314,7 +315,6 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
         "timeout",
         "timezone",
         "verbose",
-        "w3yyqf",
         "watchdog_timeout",
     ]
 
@@ -348,7 +348,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
         self.api_key: str | None = None
         self.client_pctx: str | None = None
         self.skill_push_id: str | None = None
-        self.w3yyqf: str | None = None
+        self.obfuscated_gaia_id: str | None = None
         self.process_session_base_url: str | None = None
         self.build_label: str | None = None
         self.session_id: str | None = None
@@ -524,7 +524,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                 self.api_key = init_session.api_key
                 self.client_pctx = init_session.client_pctx
                 self.skill_push_id = init_session.skill_push_id
-                self.w3yyqf = init_session.w3yyqf
+                self.obfuscated_gaia_id = init_session.obfuscated_gaia_id
                 self.process_session_base_url = init_session.process_session_base_url
                 self.build_label = init_session.build_label
                 self.session_id = init_session.session_id
@@ -1361,7 +1361,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                 api_key=self.api_key,
                 authuser=self.authuser,
                 timezone=self.timezone,
-                w3yyqf=self.w3yyqf,
+                obfuscated_gaia_id=self.obfuscated_gaia_id,
                 process_session_base_url=self.process_session_base_url,
                 verbose=self.verbose,
                 personal_context_disabled=self._personal_context_disabled,
@@ -1924,6 +1924,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                             client=self._live_client,
                             push_id=self.push_id,
                             verbose=self.verbose,
+                            client_pctx=self.client_pctx,
                         )
                         for file in files
                     )
@@ -2114,6 +2115,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                             client=self._live_client,
                             push_id=self.push_id,
                             verbose=self.verbose,
+                            client_pctx=self.client_pctx,
                         )
                         for file in files
                     )

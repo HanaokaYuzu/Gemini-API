@@ -82,7 +82,7 @@ def _init_session(language: str = "vi") -> InitSession:
         client_pctx="pctx",
         skill_push_id="feeds/skill",
         model_slugs=["gemini-hydrogen"],
-        w3yyqf="100993285818414993121",
+        obfuscated_gaia_id="100993285818414993121",
         process_session_base_url="https://geminiweb-pa.clients6.google.com",
         client=session,
         cookie_source="Base Cookies",
@@ -653,6 +653,27 @@ class TestProtocolHardening(unittest.IsolatedAsyncioTestCase):
         sync.assert_not_awaited()
         assert client.account_status == AccountStatus.UNAUTHENTICATED
 
+    async def test_upload_auth_error_passes_client_pctx_to_upload_file(self):
+        for stream in (False, True):
+            client = GeminiClient()
+            client.client = MagicMock(spec=AsyncSession)
+            client.client_pctx = "CgcSBWjK7pYx"
+            upload = AsyncMock(side_effect=AuthError("upload denied"))
+            raised: AuthError | None = None
+            with patch("gemini_webapi.client.upload_file", upload):
+                try:
+                    if stream:
+                        async for _chunk in client.generate_content_stream("hi", files=[b"data"]):
+                            pass
+                    else:
+                        await client.generate_content("hi", files=[b"data"])
+                except AuthError as exc:
+                    raised = exc
+
+            assert raised is not None
+            assert upload.await_args is not None
+            assert upload.await_args.kwargs["client_pctx"] == "CgcSBWjK7pYx"
+
     async def test_upload_auth_error_marks_generate_content_stream_unauthenticated(self):
         client = GeminiClient()
         client.client = MagicMock(spec=AsyncSession)
@@ -972,6 +993,26 @@ class TestUploadAuth(unittest.IsolatedAsyncioTestCase):
                 raised = exc
             assert raised is not None
             assert str(status_code) in str(raised)
+
+    async def test_upload_sends_client_pctx_header_when_present(self):
+        response = MagicMock(spec=Response)
+        response.status_code = 200
+        response.text = "/contrib_service/test"
+        session = MagicMock(spec=AsyncSession)
+        session.post = AsyncMock(return_value=response)
+
+        await upload_file(
+            b"hello",
+            client=session,
+            push_id="feeds/test",
+            client_pctx="CgcSBWjK7pYx",
+        )
+
+        assert session.post.await_args is not None
+        headers = session.post.await_args.kwargs["headers"]
+        assert headers["X-Client-Pctx"] == "CgcSBWjK7pYx"
+        assert headers["Push-ID"] == "feeds/test"
+        assert headers["X-Tenant-Id"] == "bard-storage"
 
     async def test_forbidden_status_from_upload_is_not_auth_error(self):
         response = MagicMock(spec=Response)

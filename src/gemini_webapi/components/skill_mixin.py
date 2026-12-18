@@ -225,7 +225,7 @@ class SkillMixin:
         headers = {
             **Headers.REFERER.value,
             "X-Tenant-Id": "agent_skills",
-            "Push-Id": self.skill_push_id or self.push_id,
+            "Push-ID": self.skill_push_id or self.push_id,
         }
         if self.client_pctx:
             headers["X-Client-Pctx"] = self.client_pctx

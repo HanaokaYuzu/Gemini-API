@@ -921,7 +921,7 @@ class TestProcessSessionAuth(unittest.TestCase):
             build_label="build",
             server_token="server-token",
             api_key="api-key",
-            w3yyqf="100993285818414993121",
+            obfuscated_gaia_id="100993285818414993121",
         )
 
         auth = session._authorization()

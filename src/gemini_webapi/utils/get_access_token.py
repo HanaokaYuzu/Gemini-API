@@ -75,6 +75,8 @@ class InitSession(NamedTuple):
     cache_key: `str | None`
         Stable cache identity used instead of ``base_psid``, such as the dedicated
         browser-imported cookie cache key.
+    obfuscated_gaia_id: `str | None`
+        Obfuscated Gaia ID from the ``W3Yyqf`` config field.
 
     """
 
@@ -88,7 +90,7 @@ class InitSession(NamedTuple):
     client_pctx: str | None
     skill_push_id: str | None
     model_slugs: list[str]
-    w3yyqf: str | None
+    obfuscated_gaia_id: str | None
     process_session_base_url: str | None
     client: AsyncSession
     cookie_source: str
@@ -109,7 +111,7 @@ _SERVER_TOKEN_RE = re.compile(r'"PI9WOb":\s*"((?:[^"\\]|\\.)*)"')
 _API_KEY_RE = re.compile(r'"d2zJAe":\s*"((?:[^"\\]|\\.)*)"')
 _CLIENT_PCTX_RE = re.compile(r'\\?"Ylro7b\\?"\s*:\s*\\?"((?:[^"\\]|\\.)+?)\\?"')
 _SKILL_PUSH_ID_RE = re.compile(r'\\?"45785737\\?"\s*:\s*\\?"(feeds/(?:[^"\\]|\\.)+?)\\?"')
-_W3YYQF_RE = re.compile(r'\\?"W3Yyqf\\?"\s*:\s*\\?"([0-9]{20,})\\?"')
+_OBFUSCATED_GAIA_ID_RE = re.compile(r'\\?"W3Yyqf\\?"\s*:\s*\\?"([0-9]{20,})\\?"')
 _PROCESS_SESSION_BASE_RE = re.compile(
     r'\\?"(GK6dn|HUGLxb)\\?"\s*:\s*\\?"(https?:\\?/\\?/(?:[^"\\]|\\.)+?)\\?"'
 )
@@ -321,7 +323,7 @@ def _extract_payload(
     api_key = _API_KEY_RE.search(text)
     client_pctx = _CLIENT_PCTX_RE.search(text)
     skill_push_id = _SKILL_PUSH_ID_RE.search(text)
-    w3yyqf = _W3YYQF_RE.search(text)
+    obfuscated_gaia_id = _OBFUSCATED_GAIA_ID_RE.search(text)
     process_session_values: dict[str, str] = {}
     for key, url in _PROCESS_SESSION_BASE_RE.findall(text):
         process_session_values.setdefault(key, url)
@@ -345,7 +347,7 @@ def _extract_payload(
         _unescape_value(client_pctx.group(1)) if client_pctx else None,
         _unescape_value(skill_push_id.group(1)) if skill_push_id else None,
         model_slugs,
-        _unescape_value(w3yyqf.group(1)) if w3yyqf else None,
+        _unescape_value(obfuscated_gaia_id.group(1)) if obfuscated_gaia_id else None,
         process_session_base,
     )
 

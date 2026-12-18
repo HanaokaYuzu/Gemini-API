@@ -70,6 +70,7 @@ async def upload_file(
     push_id: str,
     filename: str | None = None,
     verbose: bool = False,
+    client_pctx: str | None = None,
 ) -> str:
     """Upload a file to Google's server and return its identifier.
 
@@ -85,6 +86,8 @@ async def upload_file(
         Name of the file to be uploaded. Auto-generated from content when omitted.
     verbose: `bool`, optional
         If `True`, will print more infomation in logs.
+    client_pctx: `str`, optional
+        Value for the X-Client-Pctx header.
 
     Returns
     -------
@@ -135,6 +138,8 @@ async def upload_file(
             **Headers.UPLOAD.value,
             "Push-ID": push_id,
         }
+        if client_pctx:
+            request_headers["X-Client-Pctx"] = client_pctx
 
         response = await client.post(
             url=Endpoint.UPLOAD,

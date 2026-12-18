@@ -131,7 +131,7 @@ class ProcessSessionClient:
         api_key: str | None,
         authuser: int = 0,
         timezone: str = "UTC",
-        w3yyqf: str | None = None,
+        obfuscated_gaia_id: str | None = None,
         process_session_base_url: str | None = None,
         verbose: bool = False,
         personal_context_disabled: bool | None = False,
@@ -145,7 +145,7 @@ class ProcessSessionClient:
         self.api_key = api_key
         self.authuser = authuser
         self.timezone = timezone
-        self.w3yyqf = w3yyqf
+        self.obfuscated_gaia_id = obfuscated_gaia_id
         self.process_session_base_url = process_session_base_url
         self.verbose = verbose
         self.personal_context_disabled = personal_context_disabled
@@ -191,10 +191,12 @@ class ProcessSessionClient:
             return ""
 
         timestamp = int(time.time())
-        origin_token = f"{self.w3yyqf} " if self.w3yyqf else ""
+        user_identifier = f"{self.obfuscated_gaia_id} " if self.obfuscated_gaia_id else ""
 
         def digest(value: str) -> str:
-            return hashlib.sha1(f"{origin_token}{timestamp} {value} {_ORIGIN}".encode()).hexdigest()
+            return hashlib.sha1(
+                f"{user_identifier}{timestamp} {value} {_ORIGIN}".encode()
+            ).hexdigest()
 
         parts = [f"SAPISIDHASH {timestamp}_{digest(sapisid)}_u"]
         for cookie_name, label in (
