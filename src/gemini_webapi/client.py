@@ -724,12 +724,11 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                         verbose=self.verbose,
                         cache_key=self._cache_key,
                         rotation_settings=self.rotation_settings,
+                        defer_if_unscheduled=True,
                     )
 
                 interval = (
-                    max(60, server_interval)
-                    if server_interval is not None
-                    else _DEFAULT_REFRESH_INTERVAL
+                    server_interval if server_interval is not None else _DEFAULT_REFRESH_INTERVAL
                 )
 
                 if not new_1psidts:
