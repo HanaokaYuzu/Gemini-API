@@ -700,7 +700,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
     async def start_auto_refresh(self) -> None:
         """Refresh cookies on the web app schedule: immediate, 0-1s jitter, backoff on failure."""
         interval = _DEFAULT_REFRESH_INTERVAL
-        delay = random.uniform(0, 1)
+        delay = 0.0
 
         while self._running:
             await asyncio.sleep(delay)

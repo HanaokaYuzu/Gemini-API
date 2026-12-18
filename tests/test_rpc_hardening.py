@@ -589,7 +589,7 @@ class TestProtocolHardening(unittest.IsolatedAsyncioTestCase):
         ):
             await client.start_auto_refresh()
 
-        assert sleeps == [0.25, 120.25, 120.25]
+        assert sleeps == [0.0, 120.25, 120.25]
         assert rotate.await_count == 2
         assert rotate.await_args_list[0].kwargs["defer_if_unscheduled"] is True
 
@@ -997,6 +997,12 @@ class TestCookieJar(unittest.TestCase):
 
 
 class TestCookieCacheRotation(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        super().setUp()
+        random_patch = patch("gemini_webapi.utils.rotate_1psidts.random.uniform", return_value=0.0)
+        random_patch.start()
+        self.addCleanup(random_patch.stop)
+
     async def test_unscheduled_rotation_is_deferred_for_client(self):
         with (
             tempfile.TemporaryDirectory() as directory,
@@ -1010,7 +1016,7 @@ class TestCookieCacheRotation(unittest.IsolatedAsyncioTestCase):
             jar.set("__Secure-1PSIDTS", "old-ts", domain=".google.com", secure=True)
             session = MagicMock(spec=AsyncSession)
             session.cookies = jar
-            session.get = AsyncMock()
+            session.get = AsyncMock(return_value=_rotation_page())
             session.post = AsyncMock()
             started_at = time.time()
             cookie, interval = await rotate_1psidts(
@@ -1018,7 +1024,7 @@ class TestCookieCacheRotation(unittest.IsolatedAsyncioTestCase):
             )
             assert cookie == "old-ts"
             assert interval == 600.0
-            session.get.assert_not_awaited()
+            session.get.assert_awaited_once()
             session.post.assert_not_awaited()
             cache_file = get_cookies_cache_path(base_psid="psid")
             assert cache_file is not None
@@ -1060,7 +1066,7 @@ class TestCookieCacheRotation(unittest.IsolatedAsyncioTestCase):
             assert new_ts == "new-ts"
             assert remaining is not None
             assert 0 < remaining <= 600
-            session.get.assert_not_awaited()
+            session.get.assert_awaited_once()
             assert session.post.await_count == 1
             assert extract_cookie_value(jar, "__Secure-1PSIDTS") == "new-ts"
 
@@ -1107,7 +1113,7 @@ class TestCookieCacheRotation(unittest.IsolatedAsyncioTestCase):
             restarted_jar.set("__Secure-1PSID", "psid", domain=".google.com", secure=True)
             restarted = MagicMock(spec=AsyncSession)
             restarted.cookies = restarted_jar
-            restarted.get = AsyncMock()
+            restarted.get = AsyncMock(return_value=_rotation_page())
             restarted.post = AsyncMock()
             with patch(
                 "gemini_webapi.utils.rotate_1psidts.time.time", return_value=started_at + 120
@@ -1116,7 +1122,7 @@ class TestCookieCacheRotation(unittest.IsolatedAsyncioTestCase):
             assert cookie == "new-ts"
             assert remaining is not None
             assert 400 <= remaining <= 490
-            restarted.get.assert_not_awaited()
+            restarted.get.assert_awaited_once()
             restarted.post.assert_not_awaited()
 
     async def test_failed_rotation_persists_backoff_for_restarts(self):
@@ -1156,7 +1162,7 @@ class TestCookieCacheRotation(unittest.IsolatedAsyncioTestCase):
             restarted_jar.set("__Secure-1PSID", "psid", domain=".google.com", secure=True)
             restarted = MagicMock(spec=AsyncSession)
             restarted.cookies = restarted_jar
-            restarted.get = AsyncMock()
+            restarted.get = AsyncMock(return_value=_rotation_page())
             restarted.post = AsyncMock()
             with patch(
                 "gemini_webapi.utils.rotate_1psidts.time.time", return_value=started_at + 120
@@ -1165,7 +1171,7 @@ class TestCookieCacheRotation(unittest.IsolatedAsyncioTestCase):
             assert cookie == "old-ts"
             assert remaining is not None
             assert 1080 <= remaining <= 1190
-            restarted.get.assert_not_awaited()
+            restarted.get.assert_awaited_once()
             restarted.post.assert_not_awaited()
 
     async def test_rotation_returns_server_interval(self):
@@ -1202,7 +1208,7 @@ class TestCookieCacheRotation(unittest.IsolatedAsyncioTestCase):
         await check_interval(')]}\'\n\n[["identity.hfcr",30],["di",8]]', 60.0)
         await check_interval("not-json", None)
 
-    async def test_rotation_posts_legacy_payload_directly(self):
+    async def test_rotation_matches_live_page_params_headers_and_body(self):
         with (
             tempfile.TemporaryDirectory() as directory,
             patch(
@@ -1224,7 +1230,9 @@ class TestCookieCacheRotation(unittest.IsolatedAsyncioTestCase):
 
             session = MagicMock(spec=AsyncSession)
             session.cookies = jar
-            session.get = AsyncMock()
+            session.get = AsyncMock(
+                return_value=_rotation_page(token="-574451001510823089", og_pid="321.0")
+            )
             session.post = AsyncMock(side_effect=fake_post)
             settings = RotationSettings(
                 page_url="https://accounts.google.com/RotateCookiesPage",
@@ -1233,15 +1241,40 @@ class TestCookieCacheRotation(unittest.IsolatedAsyncioTestCase):
                 exp_id=7,
             )
 
-            await rotate_1psidts(session, base_psid="psid", rotation_settings=settings)
+            with (
+                patch(
+                    "gemini_webapi.utils.rotate_1psidts.random.uniform",
+                    return_value=0.5,
+                ),
+                patch(
+                    "gemini_webapi.utils.rotate_1psidts.asyncio.sleep",
+                    new_callable=AsyncMock,
+                ) as sleep,
+            ):
+                await rotate_1psidts(session, base_psid="psid", rotation_settings=settings)
+            sleep.assert_awaited_once_with(0.5)
 
-            session.get.assert_not_awaited()
+            assert session.get.await_args is not None
+            get_args = session.get.await_args
+            assert get_args.args[0] == settings.page_url
+            assert get_args.kwargs["params"] == {
+                "og_pid": "321",
+                "rot": "4",
+                "origin": "https://gemini.google.com",
+                "exp_id": "7",
+            }
+            page_url = (
+                "https://accounts.google.com/RotateCookiesPage?"
+                "og_pid=321&rot=4&origin=https%3A%2F%2Fgemini.google.com&exp_id=7"
+            )
+            assert get_args.kwargs["headers"]["Referer"] == "https://gemini.google.com/"
+
             assert session.post.await_args is not None
             post_args = session.post.await_args
             assert post_args.kwargs["url"] == Endpoint.ROTATE_COOKIES
-            assert post_args.kwargs["data"] == '[000,"-0000000000000000000"]'
+            assert post_args.kwargs["data"] == '[321,"-574451001510823089"]'
             headers = post_args.kwargs["headers"]
-            assert "Referer" not in headers
+            assert headers["Referer"] == page_url
             assert headers["Origin"] == "https://accounts.google.com"
             assert headers["Content-Type"] == "application/json"
             assert headers["Accept"] == "*/*"
