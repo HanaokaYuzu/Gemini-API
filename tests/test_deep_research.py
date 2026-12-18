@@ -12,9 +12,15 @@ set_log_level("DEBUG")
 
 class TestResearchMixin(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        self.geminiclient = GeminiClient(
-            os.getenv("SECURE_1PSID"), os.getenv("SECURE_1PSIDTS"), verify=False
-        )
+        cookies: str | dict[str, str] = os.getenv("GEMINI_COOKIES") or {
+            name: value
+            for name, value in {
+                "__Secure-1PSID": os.getenv("SECURE_1PSID", ""),
+                "__Secure-1PSIDTS": os.getenv("SECURE_1PSIDTS", ""),
+            }.items()
+            if value
+        }
+        self.geminiclient = GeminiClient(cookies=cookies or None, verify=False)
 
         try:
             await self.geminiclient.init(auto_refresh=False, verbose=True)

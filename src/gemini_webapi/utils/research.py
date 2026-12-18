@@ -108,24 +108,14 @@ def extract_deep_research_plan(
     if isinstance(modify_payload, list):
         modify_prompt = _find_first_string(modify_payload)
 
-    query = (
-        get_nested_value(payload, [1, 0, 2])
-        if isinstance(get_nested_value(payload, [1, 0, 2]), str)
-        else None
-    )
-    eta_text = (
-        get_nested_value(payload, [2]) if isinstance(get_nested_value(payload, [2]), str) else None
-    )
-    confirm_prompt = (
-        get_nested_value(payload, [3, 0])
-        if isinstance(get_nested_value(payload, [3, 0]), str)
-        else None
-    )
-    confirmation_url = (
-        get_nested_value(payload, [4, 0])
-        if isinstance(get_nested_value(payload, [4, 0]), str)
-        else None
-    )
+    query_value = get_nested_value(payload, [1, 0, 2])
+    query = query_value if isinstance(query_value, str) else None
+    eta_value = get_nested_value(payload, [2])
+    eta_text = eta_value if isinstance(eta_value, str) else None
+    confirm_value = get_nested_value(payload, [3, 0])
+    confirm_prompt = confirm_value if isinstance(confirm_value, str) else None
+    confirmation_url_value = get_nested_value(payload, [4, 0])
+    confirmation_url = confirmation_url_value if isinstance(confirmation_url_value, str) else None
     raw_state = get_rich_content_field(candidate_data, Field.RESEARCH_PLAN_STATE)
     if not isinstance(raw_state, int):
         raw_state = None

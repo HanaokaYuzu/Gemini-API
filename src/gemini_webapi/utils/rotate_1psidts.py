@@ -1,11 +1,20 @@
+import asyncio
 import contextlib
 import hashlib
+import json
 import os
+import random
+import re
+import stat
 import tempfile
 import time
+from collections.abc import Mapping
 from pathlib import Path
+from typing import Any, NamedTuple
+from urllib.parse import urlencode, urlsplit
+from weakref import WeakKeyDictionary
 
-import orjson as json
+import msgspec
 from curl_cffi.requests import AsyncSession, Cookies
 
 from gemini_webapi.constants import (
@@ -19,7 +28,9 @@ from gemini_webapi.constants import (
 )
 from gemini_webapi.exceptions import AuthError
 
+from .atomic import atomic_write_bytes
 from .logger import logger
+from .parsing import extract_json_from_response
 
 
 def extract_cookie_value(cookies: Cookies, name: str) -> str | None:
@@ -27,294 +38,568 @@ def extract_cookie_value(cookies: Cookies, name: str) -> str | None:
     return next((cookie.value for cookie in cookies.jar if cookie.name == name), None)
 
 
-def _hash_psid(psid: str) -> str:
-    """Generate a stable 32-character hex hash prefix for a PSID."""
-    return hashlib.sha256(psid.strip().encode("utf-8")).hexdigest()[:32]
+def _hash_cache_key(cache_key: str) -> str:
+    """Generate a stable 32-character hex hash prefix for a cache identity."""
+    return hashlib.sha256(cache_key.strip().encode("utf-8")).hexdigest()[:32]
 
 
 def get_cookie_cache_dir() -> Path:
     """Lazy helper to get the cookie cache directory."""
-    _path = os.getenv("GEMINI_COOKIE_PATH")
-    return Path(_path) if _path else Path(tempfile.gettempdir()) / "gemini_webapi"
+    if _path := os.getenv("GEMINI_COOKIE_PATH"):
+        return Path(_path)
+    default = Path(tempfile.gettempdir()) / "gemini_webapi"
+    getuid = getattr(os, "getuid", None)
+    return default.with_name(f"{default.name}-{getuid()}") if getuid else default
 
 
-def migrate_legacy_cache(
-    legacy_path: Path,
-    target_psid: str,
-    verbose: bool = False,
-) -> Path | None:
-    """Migrate a legacy unhashed cache file to the new hashed format."""
-    cache_dir = legacy_path.parent
-    hashed_path = (
-        cache_dir / f"{COOKIE_CACHE_PREFIX}{_hash_psid(target_psid)}{COOKIE_CACHE_EXTENSION}"
-    )
+def _ensure_private_cache_dir(directory: Path) -> None:
+    """Create the cache directory private to the current user and reject symlinks."""
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if os.name != "posix":
+        return
+    info = os.lstat(directory)
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        raise OSError(f"Cookie cache path is not a real directory: {directory}")
+    if info.st_uid != os.geteuid():
+        raise PermissionError(f"Cookie cache directory is owned by another user: {directory}")
+    if stat.S_IMODE(info.st_mode) & 0o077:
+        os.chmod(directory, 0o700)
+
+
+class _CacheFileLock:
+    """Cross-process advisory lock for one cookie cache file."""
+
+    def __init__(self, target: Path) -> None:
+        self._path = target.with_name(f"{target.name}.lock")
+        self._fd: int | None = None
+
+    def acquire(self) -> None:
+        _ensure_private_cache_dir(self._path.parent)
+        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(self._path, flags, 0o600)
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                if os.fstat(fd).st_size == 0:
+                    os.write(fd, b"\0")
+                os.lseek(fd, 0, os.SEEK_SET)
+                while True:
+                    try:
+                        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                        break
+                    except OSError:
+                        time.sleep(0.05)
+            else:
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            with contextlib.suppress(OSError):
+                os.chmod(self._path, 0o600)
+            self._fd = fd
+        except BaseException:
+            os.close(fd)
+            raise
+
+    def release(self) -> None:
+        fd = self._fd
+        self._fd = None
+        if fd is None:
+            return
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
+
+
+def _read_cache_data(path: Path) -> dict[str, Any] | None:
     try:
-        content = legacy_path.read_text(encoding="utf-8")
-        if not content.strip():
-            with contextlib.suppress(OSError):
-                legacy_path.unlink()
-            if verbose:
-                logger.debug(f"Removed empty legacy cookie cache: {legacy_path.name}")
-            return None
-
-        data = json.loads(content)
-        if isinstance(data, list):
-            cache_data = {
-                "alias": target_psid,
-                "cookies": data,
-            }
-        elif isinstance(data, dict) and "cookies" in data:
-            cache_data = data
-            if "alias" not in cache_data:
-                cache_data["alias"] = target_psid
-        else:
-            with contextlib.suppress(OSError):
-                legacy_path.unlink()
-            if verbose:
-                logger.warning(f"Removed corrupt legacy cookie cache: {legacy_path.name}")
-            return None
-
-        hashed_path.parent.mkdir(parents=True, exist_ok=True)
-        hashed_path.write_bytes(json.dumps(cache_data))
-        with contextlib.suppress(OSError):
-            hashed_path.chmod(0o600)
-        with contextlib.suppress(OSError):
-            legacy_path.unlink()
-
-        if verbose:
-            logger.debug(f"Migrated legacy cookie cache: {legacy_path.name} -> {hashed_path.name}")
-        return hashed_path
-    except Exception as e:
-        with contextlib.suppress(OSError):
-            legacy_path.unlink()
-        if verbose:
-            logger.warning(f"Failed to migrate legacy cookie cache at {legacy_path}: {e}")
+        data = msgspec.json.decode(path.read_bytes())
+    except (OSError, msgspec.DecodeError):
         return None
+    return data if isinstance(data, dict) else None
+
+
+def _read_rotation_schedule(path: Path) -> tuple[float | None, float | None]:
+    data = _read_cache_data(path)
+    if data is None:
+        return None, None
+    interval = data.get("rotation_interval")
+    next_rotation_at = data.get("next_rotation_at")
+    if isinstance(interval, bool) or not isinstance(interval, (int, float)) or interval <= 0:
+        interval = None
+    if (
+        isinstance(next_rotation_at, bool)
+        or not isinstance(next_rotation_at, (int, float))
+        or next_rotation_at <= 0
+    ):
+        next_rotation_at = None
+    return (
+        float(interval) if interval is not None else None,
+        float(next_rotation_at) if next_rotation_at is not None else None,
+    )
+
+
+def _read_cached_entries(path: Path) -> list[dict[str, Any]]:
+    """Read and validate cached Google cookie entries from a cache file."""
+    data = _read_cache_data(path)
+    if data is None or not isinstance(data.get("cookies"), list):
+        return []
+    entries: list[dict[str, Any]] = []
+    now = time.time()
+    for item in data["cookies"]:
+        if not isinstance(item, dict):
+            continue
+        name, value = item.get("name"), item.get("value")
+        if not isinstance(name, str) or not name or not isinstance(value, str) or not value:
+            continue
+        raw_domain = item.get("domain")
+        domain = raw_domain if isinstance(raw_domain, str) and raw_domain else ".google.com"
+        normalized_domain = domain.lstrip(".").lower()
+        if normalized_domain != "google.com" and not normalized_domain.endswith(".google.com"):
+            continue
+        expires = item.get("expires")
+        if isinstance(expires, (int, float)) and not isinstance(expires, bool) and expires:
+            if expires < now:
+                continue
+        else:
+            expires = None
+        raw_path = item.get("path")
+        entry_path = raw_path if isinstance(raw_path, str) and raw_path else "/"
+        entries.append(
+            {
+                "name": name,
+                "value": value,
+                "domain": domain,
+                "path": entry_path,
+                "expires": expires,
+            }
+        )
+    return entries
+
+
+def _apply_cached_entries(cookies: Cookies, entries: list[dict[str, Any]]) -> None:
+    for entry in entries:
+        try:
+            cookies.set(
+                entry["name"],
+                entry["value"],
+                domain=entry["domain"],
+                path=entry["path"],
+                secure=True,
+            )
+        except Exception:
+            continue
+
+
+def _remove_cache_file(path: Path, verbose: bool = False) -> None:
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        return
+    except OSError as e:
+        if verbose:
+            logger.warning(f"Failed to clear cached cookies at {path}: {e}")
+        return
+    if verbose:
+        logger.debug(f"Cleared cached cookies at {path}.")
 
 
 def get_cookies_cache_path(
     cookies: Cookies | None = None,
     base_psid: str | None = None,
     verbose: bool = False,
+    cache_key: str | None = None,
 ) -> Path | None:
-    """Helper to get and ensure the cache file path based on hashed __Secure-1PSID.
-
-    Checks first for the hashed cache file (`.cached_cookies_{hash}.json`).
-    If a legacy unhashed file (`.cached_cookies_{psid}.json`) exists,
-    transparently migrates it to the hashed format and cleans up the legacy file.
-    """
-    target_psid = base_psid or (extract_cookie_value(cookies, COOKIE_1PSID) if cookies else None)
-    if not target_psid:
+    """Return the hashed cookie cache path for a base PSID or explicit ``cache_key``."""
+    target_key = (
+        cache_key or base_psid or (extract_cookie_value(cookies, COOKIE_1PSID) if cookies else None)
+    )
+    if not target_key:
         if verbose:
-            logger.debug("Cookie cache path not applicable: __Secure-1PSID not found.")
+            logger.debug("Cookie cache path not applicable: cache identity not found.")
         return None
 
-    cache_dir = get_cookie_cache_dir()
-    hashed_path = (
-        cache_dir / f"{COOKIE_CACHE_PREFIX}{_hash_psid(target_psid)}{COOKIE_CACHE_EXTENSION}"
+    return (
+        get_cookie_cache_dir()
+        / f"{COOKIE_CACHE_PREFIX}{_hash_cache_key(target_key)}{COOKIE_CACHE_EXTENSION}"
     )
-    legacy_path = cache_dir / f"{COOKIE_CACHE_PREFIX}{target_psid}{COOKIE_CACHE_EXTENSION}"
 
-    if hashed_path.is_file():
-        if legacy_path.is_file() and legacy_path != hashed_path:
-            with contextlib.suppress(OSError):
-                legacy_path.unlink()
-            if verbose:
-                logger.debug(f"Removed legacy cookie cache: {legacy_path.name}")
-        return hashed_path
 
-    if legacy_path.is_file():
-        if migrated := migrate_legacy_cache(legacy_path, target_psid, verbose=verbose):
-            return migrated
-        return legacy_path
+_DEFAULT_ROTATION_INTERVAL = 600.0
+_GEMINI_ORIGIN = f"{urlsplit(Endpoint.INIT).scheme}://{urlsplit(Endpoint.INIT).netloc}"
+_GBAR_CONFIG_MARKER_RE = re.compile(r"gbar_\s*=\s*\{\s*CONFIG\s*:\s*")
+_ROTATE_PAGE_INIT_RE = re.compile(
+    r"""init\(\s*(?P<quote>['"])(?P<token>[^'"]+)(?P=quote)\s*,"""
+    r"""\s*(?P<og_pid>-?[0-9]+(?:\.[0-9]+)?)\s*,"""
+    r"""\s*(?:-?[0-9]+(?:\.[0-9]+)?)\s*,\s*(?:-?[0-9]+(?:\.[0-9]+)?)\s*,"""
+    r"""\s*(?P<interval>-?[0-9]+(?:\.[0-9]+)?)\s*\)"""
+)
 
-    return hashed_path
+
+class RotationSettings(NamedTuple):
+    page_url: str = Endpoint.ROTATE_COOKIES_PAGE
+    og_pid: int = 0
+    rot: int = 0
+    exp_id: int = 0
+
+
+class _RotationContext(NamedTuple):
+    page_url: str
+    og_pid: int
+    token: str
+    interval: float
+
+
+_ROTATION_CONTEXTS: WeakKeyDictionary[AsyncSession, _RotationContext] = WeakKeyDictionary()
+
+
+def _as_int(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return None
+
+
+def _field(value: Any, index: int) -> Any:
+    return value[index] if isinstance(value, list) and len(value) > index else None
+
+
+def _parse_rotation_settings(text: str) -> RotationSettings | None:
+    """Extract rotation URL and parameters from the init page's gbar CONFIG JSON."""
+    marker = _GBAR_CONFIG_MARKER_RE.search(text)
+    if marker is None:
+        return None
+    try:
+        config, _ = json.JSONDecoder().raw_decode(text, marker.end())
+    except json.JSONDecodeError:
+        return None
+    config0 = _field(config, 0)
+    product = _field(config0, 0)
+    rotate = _field(config0, 23)
+    page = _field(rotate, 0)
+    page_url = _field(page, 3)
+    og_pid = _as_int(_field(product, 5))
+    rot = _as_int(_field(rotate, 1))
+    exp_id = _as_int(_field(rotate, 5))
+    if (
+        not isinstance(page_url, str)
+        or not page_url
+        or og_pid is None
+        or rot is None
+        or exp_id is None
+    ):
+        return None
+    return RotationSettings(page_url=page_url, og_pid=og_pid, rot=rot, exp_id=exp_id)
+
+
+def _rotation_request(settings: RotationSettings) -> tuple[str, dict[str, str]]:
+    params = {
+        "og_pid": str(settings.og_pid),
+        "rot": str(settings.rot),
+        "origin": _GEMINI_ORIGIN,
+        "exp_id": str(settings.exp_id),
+    }
+    return f"{settings.page_url}?{urlencode(params)}", params
+
+
+def _parse_rotation_interval(text: Any) -> float | None:
+    """Extract the next rotation interval from a RotateCookies response body."""
+    if not isinstance(text, str):
+        return None
+    try:
+        payload = extract_json_from_response(text)
+    except (TypeError, ValueError):
+        return None
+    for item in payload:
+        if (
+            isinstance(item, list)
+            and len(item) >= 2
+            and item[0] == "identity.hfcr"
+            and isinstance(item[1], (int, float))
+            and not isinstance(item[1], bool)
+        ):
+            return max(60.0, float(item[1]))
+    return None
+
+
+async def _get_rotation_context(
+    client: AsyncSession,
+    verbose: bool,
+    settings: RotationSettings,
+) -> _RotationContext:
+    context = _ROTATION_CONTEXTS.get(client)
+    if context is not None:
+        return context
+
+    page_url, params = _rotation_request(settings)
+    response = await client.get(
+        settings.page_url,
+        params=params,
+        headers=Headers.ROTATE_COOKIES_PAGE.value,
+    )
+    if verbose:
+        logger.debug(
+            f"HTTP Request: GET {page_url} [{response.status_code}] (HTTP/{format_http_version(response.http_version)})"
+        )
+    if response.status_code == 401:
+        raise AuthError(f"Cookie rotation page failed with status {response.status_code}")
+    response.raise_for_status()
+    text = response.text if isinstance(response.text, str) else ""
+    match = _ROTATE_PAGE_INIT_RE.search(text)
+    if not match:
+        raise ValueError("RotateCookiesPage did not contain init parameters.")
+    context = _RotationContext(
+        page_url=page_url,
+        og_pid=int(float(match.group("og_pid"))),
+        token=match.group("token"),
+        interval=max(60.0, float(match.group("interval"))),
+    )
+    _ROTATION_CONTEXTS[client] = context
+    return context
 
 
 async def rotate_1psidts(
     client: AsyncSession,
     base_psid: str | None = None,
     verbose: bool = False,
-) -> str | None:
-    """Refresh the __Secure-1PSIDTS cookie and store the refreshed cookie value in cache file.
-
-    Parameters
-    ----------
-    client : `curl_cffi.requests.AsyncSession`
-        The shared async session to use for the request.
-    base_psid : `str`, optional
-        The original base __Secure-1PSID used to pin the cache file across rotations.
-    verbose: `bool`, optional
-        If `True`, will print more infomation in logs.
-
-    Returns
-    -------
-    `str | None`
-        New value of the __Secure-1PSIDTS cookie if rotation was successful.
-
-    Raises
-    ------
-    `gemini_webapi.AuthError`
-        If request failed with 401 Unauthorized.
-    `curl_cffi.requests.exceptions.HTTPError`
-        If request failed with other status codes.
-
-    """
-    path = get_cookies_cache_path(client.cookies, base_psid=base_psid, verbose=verbose)
-    if not path:
-        return None
-
-    # Check if the cache file was modified in the last minute to avoid 429 Too Many Requests
-    if path.is_file() and time.time() - path.stat().st_mtime <= 60:
-        if verbose:
-            logger.debug("Rotation skipped, cache is still fresh (< 60s).")
-        return extract_cookie_value(client.cookies, COOKIE_1PSIDTS)
-
-    response = await client.post(
-        url=Endpoint.ROTATE_COOKIES,
-        headers=Headers.ROTATE_COOKIES.value,
-        data='[000,"-0000000000000000000"]',
+    cache_key: str | None = None,
+    rotation_settings: RotationSettings | None = None,
+    defer_if_unscheduled: bool = False,
+) -> tuple[str | None, float | None]:
+    """Refresh the __Secure-1PSIDTS cookie and return it with the seconds until next rotation."""
+    path = get_cookies_cache_path(
+        client.cookies, base_psid=base_psid, verbose=verbose, cache_key=cache_key
     )
-    if verbose:
-        logger.debug(
-            f"HTTP Request: POST {Endpoint.ROTATE_COOKIES} [{response.status_code}] (HTTP/{format_http_version(response.http_version)})"
+    if path is None:
+        return None, None
+
+    lock = _CacheFileLock(path)
+    await asyncio.to_thread(lock.acquire)
+    try:
+        settings = rotation_settings or RotationSettings()
+        had_context = client in _ROTATION_CONTEXTS
+        context = await _get_rotation_context(client, verbose=verbose, settings=settings)
+        now = time.time()
+        cached_interval, next_rotation_at = _read_rotation_schedule(path)
+        if next_rotation_at is not None:
+            if now < next_rotation_at:
+                if entries := _read_cached_entries(path):
+                    _apply_cached_entries(client.cookies, entries)
+                remaining = next_rotation_at - now
+                if verbose:
+                    logger.debug(f"Rotation skipped, next attempt due in {remaining:.0f}s.")
+                return extract_cookie_value(client.cookies, COOKIE_1PSIDTS), remaining
+        elif defer_if_unscheduled:
+            if entries := _read_cached_entries(path):
+                _apply_cached_entries(client.cookies, entries)
+            deferred_interval = max(60.0, cached_interval or _DEFAULT_ROTATION_INTERVAL)
+            with contextlib.suppress(OSError):
+                _save_cookies_unlocked(
+                    client.cookies,
+                    path,
+                    rotation_interval=deferred_interval,
+                    next_rotation_at=now + deferred_interval,
+                )
+            if verbose:
+                logger.debug(
+                    f"Rotation deferred, no schedule found; next attempt in {deferred_interval:g}s."
+                )
+            return extract_cookie_value(client.cookies, COOKIE_1PSIDTS), deferred_interval
+        elif path.is_file() and now - path.stat().st_mtime <= 60:
+            if entries := _read_cached_entries(path):
+                _apply_cached_entries(client.cookies, entries)
+            if verbose:
+                logger.debug("Rotation skipped, cache is still fresh (< 60s).")
+            return extract_cookie_value(client.cookies, COOKIE_1PSIDTS), None
+
+        current_interval = max(60.0, cached_interval or context.interval)
+        with contextlib.suppress(OSError):
+            _save_cookies_unlocked(
+                client.cookies,
+                path,
+                rotation_interval=current_interval,
+                next_rotation_at=time.time() + current_interval,
+            )
+
+        if not had_context:
+            await asyncio.sleep(random.uniform(0, 1))
+
+        headers = {
+            **Headers.ROTATE_COOKIES.value,
+            "Referer": context.page_url,
+        }
+        page = urlsplit(context.page_url)
+        rotate_url = (
+            f"{page.scheme}://{page.netloc}/RotateCookies"
+            if page.scheme and page.netloc
+            else Endpoint.ROTATE_COOKIES
         )
-    if response.status_code == 401:
-        clear_cookies_cache(client.cookies, base_psid=base_psid, verbose=verbose)
-        raise AuthError
-    response.raise_for_status()
+        try:
+            response = await client.post(
+                url=rotate_url,
+                headers=headers,
+                data=msgspec.json.encode([context.og_pid, context.token]).decode("utf-8"),
+            )
+            if verbose:
+                logger.debug(
+                    f"HTTP Request: POST {rotate_url} [{response.status_code}] (HTTP/{format_http_version(response.http_version)})"
+                )
+            if response.status_code == 401:
+                _remove_cache_file(path, verbose=verbose)
+                raise AuthError(f"Cookie rotation failed with status {response.status_code}")
+            response.raise_for_status()
+        except AuthError:
+            raise
+        except Exception:
+            failed_interval = max(60.0, current_interval * 2)
+            with contextlib.suppress(OSError):
+                _save_cookies_unlocked(
+                    client.cookies,
+                    path,
+                    rotation_interval=failed_interval,
+                    next_rotation_at=time.time() + failed_interval,
+                )
+            raise
 
-    save_cookies(client.cookies, base_psid=base_psid, verbose=verbose)
-    if new_1psidts := extract_cookie_value(client.cookies, COOKIE_1PSIDTS):
-        return new_1psidts
+        rotation_interval = _parse_rotation_interval(getattr(response, "text", None))
+        effective_interval = rotation_interval or current_interval
+        _save_cookies_unlocked(
+            client.cookies,
+            path,
+            verbose=verbose,
+            rotation_interval=effective_interval,
+            next_rotation_at=time.time() + effective_interval,
+        )
+        if new_1psidts := extract_cookie_value(client.cookies, COOKIE_1PSIDTS):
+            return new_1psidts, rotation_interval
 
-    cookie_names = [c.name for c in client.cookies.jar]
-    logger.debug(
-        f"Rotation completed but __Secure-1PSIDTS not found. Response cookies: {cookie_names}"
-    )
-    return None
+        cookie_names = [c.name for c in client.cookies.jar]
+        logger.debug(
+            f"Rotation completed but __Secure-1PSIDTS not found. Response cookies: {cookie_names}"
+        )
+        return None, rotation_interval
+    finally:
+        lock.release()
 
 
 def clear_cookies_cache(
     cookies: Cookies | None = None,
     base_psid: str | None = None,
     verbose: bool = False,
+    cache_key: str | None = None,
 ) -> None:
-    """Delete the cached cookies for a session.
+    """Delete the cached cookies for a base PSID or explicit ``cache_key``."""
+    path = get_cookies_cache_path(
+        cookies, base_psid=base_psid, verbose=verbose, cache_key=cache_key
+    )
+    if path is None or not path.is_file():
+        return
+    lock = _CacheFileLock(path)
+    try:
+        lock.acquire()
+        _remove_cache_file(path, verbose=verbose)
+    except OSError as e:
+        if verbose:
+            logger.warning(f"Failed to clear cached cookies at {path}: {e}")
+    finally:
+        lock.release()
 
-    Parameters
-    ----------
-    cookies: `curl_cffi.requests.Cookies`, optional
-        Cookies identifying the cache entry, by their `__Secure-1PSID`.
-    base_psid: `str`, optional
-        The base __Secure-1PSID used to pin the cache entry.
-    verbose: `bool`, optional
-        If `True`, will print more infomation in logs.
 
-    """
-    path = get_cookies_cache_path(cookies, base_psid=base_psid, verbose=verbose)
-    if path and path.is_file():
-        try:
-            path.unlink()
-            if verbose:
-                logger.debug(f"Cleared cached cookies at {path}.")
-        except OSError as e:
-            if verbose:
-                logger.warning(f"Failed to clear cached cookies at {path}: {e}")
+def _save_cookies_unlocked(
+    cookies: Cookies,
+    path: Path,
+    *,
+    verbose: bool = False,
+    previous: Mapping[str, str] | None = None,
+    rotation_interval: float | None = None,
+    next_rotation_at: float | None = None,
+) -> None:
+    """Save cookies while preserving newer cache entries from concurrent clients."""
+    if rotation_interval is None or next_rotation_at is None:
+        stored_interval, stored_next = _read_rotation_schedule(path)
+        rotation_interval = stored_interval if rotation_interval is None else rotation_interval
+        next_rotation_at = stored_next if next_rotation_at is None else next_rotation_at
+    existing = {entry["name"]: entry for entry in _read_cached_entries(path)}
+    merged = dict(existing)
+    for cookie in cookies.jar:
+        is_auth_cookie = cookie.name in [COOKIE_1PSID, COOKIE_1PSIDTS]
+        domain = cookie.domain.lstrip(".").lower() if cookie.domain else ""
+        is_google_domain = domain == "google.com" or domain.endswith(".google.com")
+        if not is_google_domain or not (
+            is_auth_cookie or cookie.expires is None or not cookie.is_expired()
+        ):
+            continue
+        current = existing.get(cookie.name)
+        # If this client never changed the cookie since init, a newer value
+        # written by another process should not be overwritten with our stale copy.
+        if (
+            previous is not None
+            and current is not None
+            and previous.get(cookie.name) == cookie.value
+            and current["value"] != cookie.value
+        ):
+            continue
+        merged[cookie.name] = {
+            "name": cookie.name,
+            "value": cookie.value,
+            "domain": cookie.domain,
+            "path": cookie.path,
+            "expires": cookie.expires,
+        }
 
-    # If base_psid was specified and current rotated PSID differs, also clean up the alias file
-    current_psid = extract_cookie_value(cookies, COOKIE_1PSID) if cookies else None
-    if current_psid and base_psid and current_psid != base_psid:
-        alias_path = (
-            get_cookie_cache_dir()
-            / f"{COOKIE_CACHE_PREFIX}{_hash_psid(current_psid)}{COOKIE_CACHE_EXTENSION}"
-        )
-        if alias_path.is_file() and alias_path != path:
-            with contextlib.suppress(OSError):
-                alias_path.unlink()
-            if verbose:
-                logger.debug(f"Cleared alias cached cookies at {alias_path}.")
+    if not merged:
+        return
+    cookie_list = [merged[name] for name in sorted(merged)]
+    cache_data: dict[str, Any] = {"cookies": cookie_list}
+    if rotation_interval is not None:
+        cache_data["rotation_interval"] = rotation_interval
+    if next_rotation_at is not None:
+        cache_data["next_rotation_at"] = next_rotation_at
+    encoded = msgspec.json.encode(cache_data)
+    _ensure_private_cache_dir(path.parent)
+    atomic_write_bytes(path, encoded)
 
-    # Also clean up legacy unhashed file if it exists
-    if target_psid := (base_psid or current_psid):
-        legacy_path = (
-            get_cookie_cache_dir() / f"{COOKIE_CACHE_PREFIX}{target_psid}{COOKIE_CACHE_EXTENSION}"
-        )
-        if legacy_path.is_file() and legacy_path != path:
-            with contextlib.suppress(OSError):
-                legacy_path.unlink()
-            if verbose:
-                logger.debug(f"Cleared legacy cached cookies at {legacy_path}.")
+    if verbose:
+        logger.debug(f"Saved cookies to cache successfully ({len(cookie_list)} cookies).")
 
 
 def save_cookies(
     cookies: Cookies,
     base_psid: str | None = None,
     verbose: bool = False,
+    cache_key: str | None = None,
+    previous: Mapping[str, str] | None = None,
 ) -> None:
-    """Save persistent cookies to cache file with stable hash prefix and value alias."""
-    current_psid = extract_cookie_value(cookies, COOKIE_1PSID)
-    target_psid = base_psid or current_psid
-    if not target_psid:
+    """Save persistent cookies to the cache file pinned by a base PSID or ``cache_key``."""
+    target_key = cache_key or base_psid or extract_cookie_value(cookies, COOKIE_1PSID)
+    if not target_key:
         if verbose:
-            logger.debug("Skipping saving cookies: __Secure-1PSID not found.")
+            logger.debug("Skipping saving cookies: cache identity not found.")
         return
-
-    path = get_cookies_cache_path(cookies, base_psid=target_psid, verbose=verbose)
-    if not path:
+    path = get_cookies_cache_path(
+        cookies,
+        base_psid=base_psid,
+        verbose=verbose,
+        cache_key=cache_key,
+    )
+    if path is None:
         return
-
-    cookie_list = []
-    for cookie in cookies.jar:
-        is_auth_cookie = cookie.name in [COOKIE_1PSID, COOKIE_1PSIDTS]
-        domain = cookie.domain.lstrip(".").lower() if cookie.domain else ""
-        is_google_domain = domain == "google.com" or domain.endswith(".google.com")
-        if is_google_domain and (
-            is_auth_cookie or (cookie.expires is not None and not cookie.is_expired())
-        ):
-            cookie_list.append(
-                {
-                    "name": cookie.name,
-                    "value": cookie.value,
-                    "domain": cookie.domain,
-                    "path": cookie.path,
-                    "expires": cookie.expires,
-                }
-            )
-
-    if cookie_list:
-        cache_data = {
-            "alias": current_psid or target_psid,
-            "cookies": cookie_list,
-        }
-        encoded = json.dumps(cache_data)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(encoded)
-        with contextlib.suppress(OSError):
-            path.chmod(0o600)  # Restrict cookie cache to owner read/write only
-
-        # If current rotated PSID differs from base_psid, link or write the alias file
-        if current_psid and base_psid and current_psid != base_psid:
-            alias_path = (
-                get_cookie_cache_dir()
-                / f"{COOKIE_CACHE_PREFIX}{_hash_psid(current_psid)}{COOKIE_CACHE_EXTENSION}"
-            )
-            if alias_path != path:
-                try:
-                    if alias_path.is_file() or alias_path.is_symlink():
-                        if not (
-                            hasattr(os.path, "samefile") and os.path.samefile(alias_path, path)
-                        ):
-                            alias_path.unlink()
-                            alias_path.hardlink_to(path)
-                    else:
-                        alias_path.hardlink_to(path)
-                except (OSError, NotImplementedError):
-                    alias_path.write_bytes(encoded)
-                with contextlib.suppress(OSError):
-                    alias_path.chmod(0o600)
-                if verbose:
-                    logger.debug(f"Saved alias cookies to cache: {alias_path.name}")
-
-        if verbose:
-            logger.debug(f"Saved cookies to cache successfully ({len(cookie_list)} cookies).")
+    lock = _CacheFileLock(path)
+    lock.acquire()
+    try:
+        _save_cookies_unlocked(cookies, path, verbose=verbose, previous=previous)
+    finally:
+        lock.release()

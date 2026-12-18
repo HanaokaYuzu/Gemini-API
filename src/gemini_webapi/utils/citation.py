@@ -12,8 +12,8 @@ from typing import Any
 
 from .parsing import get_nested_value
 
-_CITE_MARKER_RE = re.compile(r"\[cite:\s*([\d,\s]+)\]")
-_CITE_NUMBER_RE = re.compile(r"\d+")
+_CITE_MARKER_RE = re.compile(r"\[cite:\s*([0-9,\s]+)\]")
+_CITE_NUMBER_RE = re.compile(r"[0-9]+")
 
 
 def citation_numbers(marker: str) -> list[str]:
