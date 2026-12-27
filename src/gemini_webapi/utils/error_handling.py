@@ -326,7 +326,7 @@ class RpcErrorInfo:
 
 
 def parse_batchexecute_error(part: Any) -> RpcErrorInfo | None:
-    """Parse a live ``wrb.fr`` batchexecute part's field 5 status, if present."""
+    """Parse the status from a live ``wrb.fr`` batchexecute part, if present."""
     if not isinstance(part, list) or len(part) <= 5 or part[0] != "wrb.fr":
         return None
     status = part[5]

@@ -6,6 +6,8 @@ from typing import Any
 
 import msgspec
 
+from gemini_webapi.constants import GENERATED_IMAGE_ID_RE
+
 from .logger import logger
 
 _XSSI_PREFIX = ")]}'"
@@ -103,12 +105,12 @@ def get_nested_value(
 
 
 def get_sparse_bundle(container: Any) -> dict | None:
-    """The dict of sparse fields a JSPB array carries in its final slot.
+    """The dict of sparse entries a structured array carries in its final slot.
 
-    Low field numbers occupy their positional index, while sparse high-numbered fields are
-    collected into a dict keyed by the 1-based field number, so positional 86 appears as
-    key "87". That dict is always the array's last element, so its index moves with the
-    array's length - index 0 of a one-element block on a music turn, index 8 of a
+    Low-index entries occupy their positional index, while sparse high-index
+    entries are collected into a dict keyed by their 1-based index. That dict
+    is always the array's last element, so its index moves with the array's
+    length - index 0 of a one-element block on a music turn, index 8 of a
     nine-element block on a finished research turn - and cannot be anchored to.
     """
     if isinstance(container, list) and container and isinstance(container[-1], dict):
@@ -117,16 +119,16 @@ def get_sparse_bundle(container: Any) -> dict | None:
 
 
 def get_field(container: Any, index: int, default: Any = None) -> Any:
-    """Read field `index` of a JSPB array from whichever form carries it.
+    """Read entry `index` from whichever structured representation carries it.
 
     Checks the positional slot first, then the sparse bundle described in
-    :func:`get_sparse_bundle`. Only one of the two ever holds a given field.
+    :func:`get_sparse_bundle`. Only one of the two ever holds a given entry.
     """
     if not isinstance(container, list) or not container:
         return default
 
     value = container[index] if 0 <= index < len(container) else None
-    # A dict in that slot is the sparse bundle itself, not the field's value
+    # A dict in that slot is the sparse bundle itself, not the entry's value
     if value in (None, [], {}) or isinstance(value, dict):
         bundle = get_sparse_bundle(container)
         value = bundle.get(str(index + 1)) if bundle else None
@@ -135,8 +137,20 @@ def get_field(container: Any, index: int, default: Any = None) -> Any:
 
 
 def get_rich_content_field(candidate_data: Any, index: int, default: Any = None) -> Any:
-    """Read field `index` of a candidate's `[12]` rich content block."""
+    """Read an entry from a candidate's rich-content block."""
     return get_field(get_nested_value(candidate_data, [12]), index, default)
+
+
+def extract_generated_image_id(value: Any) -> str:
+    """Extract a generated-image content id from its legacy list or live string form."""
+    if isinstance(value, list):
+        return extract_generated_image_id(value[0]) if value else ""
+    if not isinstance(value, str):
+        return ""
+    if match := GENERATED_IMAGE_ID_RE.search(value):
+        return match.group(0)
+    stripped = value.strip().lstrip("<").rstrip(">").strip()
+    return stripped if stripped.startswith(("http://", "https://")) else ""
 
 
 class StreamingFrameParser:

@@ -4,7 +4,7 @@ Gemini replaced Gems with managed Skills. The web app stores each skill as a
 ``SKILL.md`` archive uploaded to the agent-skills contribution endpoint, then
 registers or updates it through ``batchexecute``.
 
-Payloads are the JSPB JSON arrays the frontend sends through ``batchexecute``.
+Payloads use the structured arrays the frontend sends through ``batchexecute``.
 """
 
 import io
@@ -110,7 +110,7 @@ def _extract_skill_id(body: Any) -> str | None:
 
 
 def _parse_skill(data: Any) -> Skill | None:
-    """Convert one JSPB managed-skill array into a :class:`Skill`."""
+    """Convert one structured managed-skill array into a :class:`Skill`."""
     if not isinstance(data, list) or not data:
         return None
     skill_id = get_nested_value(data, [0])
@@ -175,6 +175,8 @@ class SkillMixin:
         ) -> "Response": ...
 
         def _check_account_status(self, raise_error: bool = False) -> bool: ...
+
+        async def _ensure_running_for_live_request(self) -> None: ...
 
         def _mark_unauthenticated(self) -> None: ...
 
@@ -252,6 +254,7 @@ class SkillMixin:
 
     async def _upload_skill_archive(self, filename: str, archive: bytes) -> str:
         """Upload a skill archive and return its contribution path."""
+        await self._ensure_running_for_live_request()
         start = await self._live_client.post(
             _skill_upload_url(self.upload_base_url, self.authuser),
             headers={

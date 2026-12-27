@@ -232,7 +232,7 @@ Available tools: `"image"`, `"video"`, `"music"`, `"canvas"`, `"search"`, `"deep
 
 | Tool              | Options         | Live values (default first)                                                                                                                                                                                                                                                                                        |
 | ----------------- | --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `image`           | `image_options` | `aspect_ratio`: `"1:1"`, `"9:16"`, `"3:4"`, `"4:3"`, `"16:9"`; `format`: `"image"`, `"gif"`                                                                                                                                                                                                                        |
+| `image`           | `image_options` | `aspect_ratio`: `"1:1"`, `"9:16"`, `"3:4"`, `"4:3"`, `"16:9"`; `format`: `"image"`, `"gif"`; `resolution`: `"1K"`, `"2K"` (when exposed for the account)                                                                                                                                                           |
 | `video`           | `video_options` | `aspect_ratio`: `"16:9"`, `"9:16"`; `format`: `"video"`, `"gif"`                                                                                                                                                                                                                                                   |
 | `music`           | `music_options` | `duration`: `"short"`, `"standard"`; `vocals`: `"custom"`, `"lyrics"`, `"instrumental"`; `genre`: `"pop"`, `"hip_hop"`, `"rock"`, `"kpop"`, `"latin"`, `"electronic"`, `"rnb"`, `"country"`, `"afrobeat"`, `"reggae"`, `"jazz_blues"`, `"classical"`, `"folk"`, `"lofi"`, `"acoustic"`, `"cinematic"`, `"ambient"` |
 | `canvas`          | none            | no options                                                                                                                                                                                                                                                                                                         |
@@ -241,6 +241,8 @@ Available tools: `"image"`, `"video"`, `"music"`, `"canvas"`, `"search"`, `"deep
 | `guided_learning` | none            | no options                                                                                                                                                                                                                                                                                                         |
 
 Omitting an option lets the live web defaults apply: image sends no option fields, video uses landscape `16:9` + normal video format, and music sends no option fields. Options can be passed as dictionaries or the exported `ImageOptions`, `VideoOptions`, and `MusicOptions` models.
+
+Available tools, options and models depend on the account's tier and are resolved dynamically from the live web configuration rather than hardcoded. `GetUserStatus` provides the companion option groups, capability flags and selectable model list; the client applies the web UI's required-flag checks and stores the resolved groups on `client.media_option_groups` (`MediaOptionGroup`/`MediaOption` models with localized titles and feature IDs) and the usable tools on `client.available_media_tools`. Free and paid tiers can therefore expose different capabilities: for example, a free account may not offer video creation, may expose fewer image controls, and may only allow its discovered model(s) without the broader model choice available on paid tiers. Omitting a tool option always keeps the live default; passing an explicit option/tool/model that the current account does not expose raises an error before the upload or generation request is sent, matching the web UI where unavailable controls are hidden.
 
 Replies across regular and Guided Learning chats can include follow-up suggestion cards or elicitation choices from the web UI. These are exposed on `response.follow_ups` as `FollowUpSuggestion` objects (`label`, `query`, `query_intent`, `kind`, `group_message`), and their markup is removed from `response.text`. Pass a suggestion back with `follow_up=` on `generate_content`, `generate_content_stream`, `ChatSession.send_message`, or `ChatSession.send_message_stream` to continue the conversation as if the card was clicked in the web UI. Elicitation groups use `kind="elicitation"`; `group_message` is only the prompt shown above the choices.
 
@@ -516,7 +518,7 @@ asyncio.run(main())
 
 You can specify which language model to use by passing the `model` argument to `GeminiClient.generate_content` or `GeminiClient.start_chat`. Omit it, or pass `None`, to let Google use your account's default model.
 
-Models are discovered **dynamically** at init time from your account, along with the request headers and tier capacity each one needs. Pass a name, alias, display name or id string - or an `AvailableModel` straight from `list_models()`. Names follow whatever Google publishes to your account, so run the snippet below to see your own list rather than hardcoding one.
+Models are discovered **dynamically** at init time from your account, along with the request headers and tier capacity each one needs. `list_models()` returns the models discovered for the current account; free and guest sessions may expose fewer entries, and only entries with `is_available=True` can be used. Pass a name, alias, display name or id string - or an `AvailableModel` straight from `list_models()`. Names follow whatever Google publishes to your account, so run the snippet below to see your own list rather than hardcoding one. Passing a model that is not available for the current account raises an error.
 
 ```python
 async def main():
@@ -717,6 +719,8 @@ asyncio.run(main())
 
 To create an animated GIF, pass `image_options={"format": "gif"}` (and optionally an `aspect_ratio`). GIF outputs are returned in `response.images` as `GeneratedGif` objects.
 
+Image resolution selection (`1K` / `2K`) is a tier-dependent live web control, exposed only for accounts whose live configuration includes it. Pass `image_options={"resolution": "1K"}` or `"2K"` (or `ImageResolution.ONE_K` / `ImageResolution.TWO_K`) with `tool="image"` when available; omitting it keeps the browser's default resolution. If the current account does not expose resolution selection, passing it raises an error before sending a request. Use `client.media_option_groups` and `client.available_media_tools` to inspect the exact options available for the account.
+
 > [!NOTE]
 >
 > By default, when asked to send images (like in the previous example), Gemini will send images fetched from the web instead of generating images with an AI model, unless you specifically ask it to "generate" images in your prompt. In this package, web images and generated images are treated differently as `WebImage` and `GeneratedImage`, and are automatically categorized in the output.
@@ -727,7 +731,7 @@ Gemini can generate videos and audio/music content. These are returned as `Gener
 
 > [!NOTE]
 >
-> You may need an active subscription to access Gemini's video and audio generation features.
+> Video and audio generation availability depends on your account tier and region.
 
 ```python
 async def main():
@@ -853,7 +857,7 @@ if (doc := output.deep_research_document) and doc.ready:
 
 > [!NOTE]
 >
-> You may need an active subscription to access Gemini's deep research feature.
+> Deep research availability depends on your account tier and region.
 
 **Quick one-call method:**
 

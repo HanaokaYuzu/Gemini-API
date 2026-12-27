@@ -6,17 +6,15 @@ from curl_cffi.requests import BrowserTypeLiteral
 
 
 class Field(IntEnum):
-    """Field numbers inside Gemini's JSPB arrays.
+    """Identifiers for rich-content sections in Gemini responses.
 
-    A JSPB array addresses each field by position and collects sparse high-numbered fields
-    into a dict in its final slot, keyed by the field number + 1 - so field 86 appears
-    either at index 86 or under key "87". `utils.get_field` resolves both, so every read
-    goes through it by number rather than raw container offsets.
+    Response containers may store sections positionally or in sparse bundles.
+    ``utils.get_field`` resolves either representation by identifier so reads
+    do not depend on raw container offsets.
 
-    Numbering is per container. These are the fields of a candidate's rich content block
-    `[12]`, except `CITATIONS`, which carries citation groups in every container that has
-    them: a grounded reply's rich content block, and `[17][1]` / `[5]` of a research
-    document.
+    Identifiers are scoped per container. These identify sections of a
+    candidate's rich-content block; ``CITATIONS`` also appears in research
+    document source containers.
     """
 
     WEB_IMAGES = 1
@@ -39,7 +37,18 @@ CARD_CONTENT_RE = re.compile(r"^https?://googleusercontent\.com/card_content/[0-
 ARTIFACTS_RE = re.compile(
     r"https?://googleusercontent\.com/(?:[A-Za-z0-9_-]+/)+[0-9]+(?:_[0-9]+)*\n*"
 )
+ATTACHMENT_IMAGE_TAG_RE = re.compile(
+    r"""<Image\b(?=(?:[^>"']|"[^"]*"|'[^']*')*\bsrc=["']image_generation_content/)"""
+    r"""(?:[^>"']|"[^"]*"|'[^']*')*?/>\n*"""
+)
+ATTACHMENT_IMAGE_TAG_PARTIAL_RE = re.compile(
+    r"""<Image\b(?=(?:[^>"']|"[^"]*"|'[^']*')*\bsrc=["']image_generation_content/)"""
+    r"""(?:[^>"']|"[^"]*"|'[^']*')*$"""
+)
 GENERATED_GIF_RE = re.compile(r"https?://googleusercontent\.com/generated_animated_image/[0-9]+")
+GENERATED_IMAGE_ID_RE = re.compile(
+    r"https?://googleusercontent\.com/image_generation_content/[0-9]+(?:_[0-9]+)?"
+)
 MODEL_PREFIX_RE = re.compile(r"^gemini-(?:[0-9]+(?:\.[0-9]+)?-)?")
 DEFAULT_METADATA = ["", "", "", None, None, None, None, None, None, ""]
 

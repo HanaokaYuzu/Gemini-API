@@ -7,7 +7,7 @@ from pydantic import BaseModel
 class Skill(BaseModel):
     """A Gemini managed skill.
 
-    Skills replaced Gems. Fields mirror the managed-skill messages returned by
+    Skills replaced Gems. Attributes mirror the managed-skill data returned by
     the list and get endpoints.
     """
 

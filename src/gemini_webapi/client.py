@@ -26,6 +26,8 @@ from curl_cffi.requests.exceptions import ReadTimeout
 from .components import ChatMixin, ResearchMixin, SkillMixin
 from .constants import (
     ARTIFACTS_RE,
+    ATTACHMENT_IMAGE_TAG_PARTIAL_RE,
+    ATTACHMENT_IMAGE_TAG_RE,
     BROWSER_COOKIE_CACHE_KEY,
     BROWSER_TYPE,
     CARD_CONTENT_RE,
@@ -62,6 +64,7 @@ from .types import (
     GeneratedMedia,
     GeneratedVideo,
     ImageOptions,
+    MediaOptionGroup,
     MediaTool,
     ModelOutput,
     MusicOptions,
@@ -81,6 +84,7 @@ from .utils import (
     extract_cookie_value,
     extract_deep_research_document,
     extract_deep_research_plan,
+    extract_generated_image_id,
     extract_json_from_response,
     extract_json_payload_from_response,
     get_access_token,
@@ -113,10 +117,12 @@ from .utils.error_handling import (
     raise_batchexecute_error,
 )
 from .utils.media_tools import (
+    MediaAvailability,
     ResolvedFollowUp,
     ResolvedMediaSelection,
     extract_canvas_artifacts,
     parse_follow_ups,
+    parse_media_availability,
     resolve_follow_up,
     resolve_media_selection,
 )
@@ -239,7 +245,7 @@ def _format_graphql_errors(errors: list[dict[str, Any]]) -> str:
     return "; ".join(parts)
 
 
-# Activity state sync (ESY5D [5]) runs on a ~5 minute heartbeat and throttles
+# Activity state sync runs on a ~5 minute heartbeat and throttles
 # activity-triggered syncs to at most one every 10 seconds.
 _ACTIVITY_SYNC_INTERVAL = 300.0
 _ACTIVITY_SYNC_MIN_INTERVAL = 10.0
@@ -317,7 +323,7 @@ def _parse_personal_context_disabled(value: Any) -> bool | None:
 
 
 def _parse_preference_bool(preferences: Any, field_number: int) -> bool:
-    """Read a 1-based boolean preference field from the preferences payload."""
+    """Read a boolean preference value from the preferences payload."""
     if not isinstance(preferences, list) or not preferences:
         return False
     sparse = preferences[-1] if isinstance(preferences[-1], dict) else None
@@ -453,6 +459,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
         "_extra_quota",
         "_initializing",
         "_lock",
+        "_media_availability",
         "_memory_options_enabled",
         "_model_registry",
         "_model_slugs",
@@ -564,6 +571,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
         self._reqid: int = random.randint(10000, 99999)
         self._model_registry: dict[str, AvailableModel] = {}
         self._model_slugs: list[str] = []
+        self._media_availability: MediaAvailability | None = None
         self._personal_context_disabled: bool | None = None
         self._memory_options_enabled = False
         self._auto_model_selection_enabled = False
@@ -586,6 +594,20 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
     def extra_quota(self) -> dict[str, Any] | None:
         """Get the additional-feature quota state returned by ``CHECK_QUOTA``."""
         return self._extra_quota
+
+    @property
+    def media_option_groups(self) -> list[MediaOptionGroup]:
+        """Get live companion option groups resolved for this account."""
+        if self._media_availability is None:
+            return []
+        return list(self._media_availability.groups)
+
+    @property
+    def available_media_tools(self) -> list[MediaTool]:
+        """Get media tools exposed for this account's live web configuration."""
+        if self._media_availability is None:
+            return list(MediaTool)
+        return [tool for tool in MediaTool if tool in self._media_availability.available_tools]
 
     @property
     def usage_info(self) -> dict[str, Any] | None:
@@ -649,7 +671,9 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
         timezone: str | None = None,
         authuser: int | None = None,
     ) -> None:
-        """Get SNlM0e value as access token. Without this token posting will fail with 400 bad request.
+        """Fetch the access token needed for authenticated requests.
+
+        Without this token, posting will fail with a 400 bad request.
 
         Parameters
         ----------
@@ -680,6 +704,8 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
             if self._running:
                 return
 
+            self._model_registry.clear()
+            self._media_availability = None
             self._initializing = True
             init_session: InitSession | None = None
             try:
@@ -814,6 +840,8 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                 self._memory_options_enabled = False
                 self._auto_model_selection_enabled = False
                 self._process_session = None
+                self._model_registry.clear()
+                self._media_availability = None
                 self._usage_query_signature = None
                 self._botguard_warmup_task = None
 
@@ -904,6 +932,8 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
 
         was_running = self._running
         self._running = False
+        self._model_registry.clear()
+        self._media_availability = None
 
         closing_jar: Cookies | None = None
         try:
@@ -1121,6 +1151,8 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
         Builds :class:`AvailableModel` instances from the RPC response so that
         model headers are always up-to-date without hardcoded values.
         """
+        self._model_registry.clear()
+        self._media_availability = None
         response = await self._batch_execute(
             [
                 RPCData(
@@ -1178,11 +1210,16 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                     continue
 
             models_list = get_nested_value(part_body, [15])
+            tier_flags = get_nested_value(part_body, [16], [])
+            tier_flags = tier_flags if isinstance(tier_flags, list) else []
+            capability_flags = get_nested_value(part_body, [17], [])
+            capability_flags = capability_flags if isinstance(capability_flags, list) else []
+            raw_option_groups = get_nested_value(part_body, [19])
+            if isinstance(raw_option_groups, list) and raw_option_groups:
+                self._media_availability = parse_media_availability(
+                    raw_option_groups, capability_flags
+                )
             if isinstance(models_list, list):
-                tier_flags = get_nested_value(part_body, [16], [])
-                tier_flags = tier_flags if isinstance(tier_flags, list) else []
-                capability_flags = get_nested_value(part_body, [17], [])
-                capability_flags = capability_flags if isinstance(capability_flags, list) else []
                 capacity, capacity_field = AvailableModel.compute_capacity(
                     tier_flags, capability_flags
                 )
@@ -1368,6 +1405,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
         removed batch-execute usage RPCs. The result is cached and also
         available through :attr:`usage_info`.
         """
+        await self._ensure_running_for_live_request()
         self._check_account_status(raise_error=True)
         signature = await self._resolve_usage_query_signature()
         variables = msgspec.json.encode(_USAGE_QUERY_VARIABLES).decode("utf-8")
@@ -1623,6 +1661,131 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
             f"Unknown model name: '{name}'. Available registered models: "
             f"{', '.join(available_names) if available_names else 'None (call client.init() first)'}"
         )
+
+    def _resolve_model_for_request(self, model: AvailableModel) -> AvailableModel:
+        """Validate an explicitly passed model object against this account."""
+        if not self._model_registry:
+            model_label = model.model_name or model.model_id or model.display_name
+            raise ValueError(
+                f"Model '{model_label}' is not available for this account. "
+                "Available registered models: None (call client.init() first)"
+            )
+        registered = self._model_registry.get(model.model_id)
+        if registered is None:
+            for candidate in dict.fromkeys(
+                candidate for candidate in (model.model_id, model.model_name) if candidate
+            ):
+                try:
+                    registered = self._resolve_model_by_name(candidate)
+                    break
+                except ValueError:
+                    continue
+        if registered is None:
+            available_names = [m.model_name for m in self._model_registry.values()]
+            model_label = model.model_name or model.model_id or model.display_name
+            raise ValueError(
+                f"Model '{model_label}' is not available for this account. "
+                f"Available registered models: {', '.join(available_names)}"
+            )
+        return registered
+
+    async def _prepare_generation_request(
+        self,
+        *,
+        model: AvailableModel | str | None,
+        tool: MediaTool | str | Sequence[MediaTool | str] | None,
+        image_options: ImageOptions | dict[str, Any] | None,
+        video_options: VideoOptions | dict[str, Any] | None,
+        music_options: MusicOptions | dict[str, Any] | None,
+    ) -> tuple[ResolvedMediaSelection | None, AvailableModel | None]:
+        """Validate request inputs against local rules and live account gating.
+
+        Local option/model shape errors are raised immediately without network
+        access.  When dynamic account state is needed (tool/options or an
+        explicit model on a client without cached account data), this first
+        awaits :meth:`_ensure_running_for_request`, which runs the normal
+        initialization path including its network/account requests.  Once the
+        client is initialized, validation uses cached account configuration
+        only and completes before uploads or generation calls.
+        """
+        if model is not None and not isinstance(model, (str, AvailableModel)):
+            raise TypeError(
+                f"'model' must be an `AvailableModel`, string or None; got `{type(model).__name__}`"
+            )
+
+        has_media_request = any(
+            value is not None for value in (tool, image_options, video_options, music_options)
+        )
+        revalidate_media = False
+        selection: ResolvedMediaSelection | None = None
+        if has_media_request:
+            if self._running or self._media_availability is not None:
+                selection = resolve_media_selection(
+                    tool,
+                    image_options=image_options,
+                    video_options=video_options,
+                    music_options=music_options,
+                    media_availability=self._media_availability,
+                )
+            else:
+                selection = resolve_media_selection(
+                    tool,
+                    image_options=image_options,
+                    video_options=video_options,
+                    music_options=music_options,
+                    media_availability=None,
+                )
+                revalidate_media = selection is not None
+
+        needs_init = revalidate_media or (model is not None and not self._model_registry)
+        if needs_init and not self._initializing:
+            await self._ensure_running_for_request()
+            if not self._running:
+                raise APIError(
+                    "Invalid function call: GeminiClient request validation failed. "
+                    "Client initialization failed."
+                )
+
+        if revalidate_media:
+            selection = resolve_media_selection(
+                tool,
+                image_options=image_options,
+                video_options=video_options,
+                music_options=music_options,
+                media_availability=self._media_availability,
+            )
+
+        resolved_model: AvailableModel | None = None
+        if model is not None:
+            if isinstance(model, str):
+                resolved_model = self._resolve_model_by_name(model)
+            else:
+                resolved_model = self._resolve_model_for_request(model)
+            if not resolved_model.is_available:
+                raise GeminiError(
+                    f"{resolved_model.model_name} is not available for use. "
+                    f"Account status: {self.account_status.name} - {self.account_status.description}"
+                )
+        return selection, resolved_model
+
+    @running(retry=5)
+    async def _ensure_running_for_request(self) -> None:
+        """Initialize the client through the standard running wrapper when needed.
+
+        This is a no-op once the client is running; otherwise it performs the
+        normal initialization flow, including retry handling and network/account
+        requests.
+        """
+
+    async def _ensure_running_for_live_request(self) -> None:
+        """Initialize the client before direct live-session requests when needed."""
+        if self.client is not None or self._initializing:
+            return
+        await self._ensure_running_for_request()
+        if not self._running:
+            raise APIError(
+                "Invalid function call: GeminiClient request failed. Client initialization failed."
+            )
 
     def _default_model(self) -> AvailableModel | None:
         """Return the first usable model this account discovered."""
@@ -2071,6 +2234,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
         task_mode: bool = False,
         edit_parent_rid: str = "",
         edit_parent_rcid: str = "",
+        yield_partial_reasoning: bool = True,
     ) -> AsyncGenerator[ModelOutput, None]:
         """Generate one turn through the WebChannel ``processSession`` transport."""
         selected = model or self._default_model()
@@ -2163,6 +2327,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                     first_frame_timeout=min(self.timeout, self.watchdog_timeout),
                     prompt_payload=None if prompt_in_meta else prompt_payload,
                 )
+                pending_thoughts = ""
                 async for event in event_stream:
                     if event.task_progress:
                         stream_task_events.extend(event.task_progress)
@@ -2265,13 +2430,18 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                         chat.metadata = [cid, rid, rcid]
                         chat.rcid = rcid
 
+                    if not yield_partial_reasoning and thoughts:
+                        pending_thoughts = thoughts
+
                     has_content = bool(
                         text
+                        or thoughts
                         or web_images
                         or generated_images
                         or generated_videos
                         or generated_media
                         or canvas_artifacts
+                        or citations
                         or follow_ups
                         or deep_research_plan
                         or deep_research_document
@@ -2279,6 +2449,29 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                     )
                     if not has_content:
                         continue
+                    if (
+                        not yield_partial_reasoning
+                        and not event.done
+                        and not (
+                            text
+                            or web_images
+                            or generated_images
+                            or generated_videos
+                            or generated_media
+                            or canvas_artifacts
+                            or follow_ups
+                            or deep_research_plan
+                            or deep_research_document
+                            or task_progress
+                        )
+                    ):
+                        # Non-streaming callers do not need intermediate
+                        # thought/citation-only frames; skipping them keeps the
+                        # first yield on real answer content so retries and
+                        # read_chat recovery still work during reasoning.
+                        continue
+                    if not yield_partial_reasoning and not thoughts and pending_thoughts:
+                        thoughts = pending_thoughts
 
                     text_delta = ""
                     if text:
@@ -2331,7 +2524,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                     )
 
                 if not produced and cid and self._check_account_status():
-                    # The protobuf state can omit text for some turns (for
+                    # The parsed state can omit text for some turns (for
                     # example when a tool produced the answer). `read_chat`
                     # still returns the final turn in the existing JSON shape.
                     # Only accept a genuinely new model turn; otherwise this
@@ -2510,7 +2703,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
             `"search"`, `"deep_research"`, or `"guided_learning"`. Selecting multiple
             tools raises an error.
         image_options: `ImageOptions | dict`, optional
-            Single-select aspect ratio/format options for `tool="image"`.
+            Single-select aspect ratio/format/resolution options for `tool="image"`.
         video_options: `VideoOptions | dict`, optional
             Single-select aspect ratio/format options for `tool="video"`.
         music_options: `MusicOptions | dict`, optional
@@ -2552,13 +2745,16 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
             await self.reset_close_task()
 
         skill_ids = self._skill_ids(skills)
-        media_selection = resolve_media_selection(
-            tool,
+        resolved_follow_up = resolve_follow_up(follow_up)
+        media_selection, resolved_model = await self._prepare_generation_request(
+            model=model,
+            tool=tool,
             image_options=image_options,
             video_options=video_options,
             music_options=music_options,
         )
-        resolved_follow_up = resolve_follow_up(follow_up)
+        if files:
+            await self._ensure_running_for_live_request()
         if any([files, media_selection, skill_ids, resolved_follow_up]):
             self._check_account_status(raise_error=True)
 
@@ -2592,7 +2788,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
             async for chunk in self._generate(
                 prompt=prompt,
                 req_file_data=file_data,
-                model=model,
+                model=resolved_model,
                 chat=chat,
                 temporary=temporary,
                 session_state=session_state,
@@ -2604,10 +2800,12 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                 task_mode=task_mode,
                 edit_parent_rid=edit_parent_rid,
                 edit_parent_rcid=edit_parent_rcid,
+                yield_partial_reasoning=False,
                 **kwargs,
             ):
                 has_payload = bool(
                     chunk.text
+                    or chunk.thoughts
                     or chunk.images
                     or chunk.videos
                     or chunk.media
@@ -2618,6 +2816,23 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                     or chunk.follow_ups
                 )
                 if output is None or has_payload:
+                    if output is not None and has_payload and output.candidates:
+                        # Thoughts can arrive in an earlier frame while later text
+                        # frames omit them; keep the server's latest thoughts on the
+                        # final non-streaming output.
+                        previous_thoughts = {
+                            candidate.rcid: candidate.thoughts
+                            for candidate in output.candidates
+                            if candidate.thoughts
+                        }
+                        for index, candidate in enumerate(chunk.candidates):
+                            if candidate.thoughts:
+                                continue
+                            carried = previous_thoughts.get(candidate.rcid)
+                            if not carried and index < len(output.candidates):
+                                carried = output.candidates[index].thoughts
+                            if carried:
+                                candidate.thoughts = carried
                     output = chunk
                 elif chunk.task_progress:
                     # Trailing progress-only frame: keep the answer text but
@@ -2712,7 +2927,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
             `"search"`, `"deep_research"`, or `"guided_learning"`. Selecting multiple
             tools raises an error.
         image_options: `ImageOptions | dict`, optional
-            Single-select aspect ratio/format options for `tool="image"`.
+            Single-select aspect ratio/format/resolution options for `tool="image"`.
         video_options: `VideoOptions | dict`, optional
             Single-select aspect ratio/format options for `tool="video"`.
         music_options: `MusicOptions | dict`, optional
@@ -2748,13 +2963,16 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
             await self.reset_close_task()
 
         skill_ids = self._skill_ids(skills)
-        media_selection = resolve_media_selection(
-            tool,
+        resolved_follow_up = resolve_follow_up(follow_up)
+        media_selection, resolved_model = await self._prepare_generation_request(
+            model=model,
+            tool=tool,
             image_options=image_options,
             video_options=video_options,
             music_options=music_options,
         )
-        resolved_follow_up = resolve_follow_up(follow_up)
+        if files:
+            await self._ensure_running_for_live_request()
         if any([files, media_selection, skill_ids, resolved_follow_up]):
             self._check_account_status(raise_error=True)
 
@@ -2788,7 +3006,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
             stream = self._generate(
                 prompt=prompt,
                 req_file_data=file_data,
-                model=model,
+                model=resolved_model,
                 chat=chat,
                 temporary=temporary,
                 session_state=session_state,
@@ -2800,6 +3018,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                 task_mode=task_mode,
                 edit_parent_rid=edit_parent_rid,
                 edit_parent_rcid=edit_parent_rcid,
+                yield_partial_reasoning=True,
                 **kwargs,
             )
             try:
@@ -2837,14 +3056,17 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
         task_mode: bool = False,
         edit_parent_rid: str = "",
         edit_parent_rcid: str = "",
+        yield_partial_reasoning: bool = True,
         **kwargs,
     ) -> AsyncGenerator[ModelOutput, None]:
         """Send one content-generation turn over the processSession transport."""
         assert prompt, "Prompt cannot be empty."
 
         selected: AvailableModel | None
-        if model is None or isinstance(model, AvailableModel):
-            selected = model
+        if model is None:
+            selected = None
+        elif isinstance(model, AvailableModel):
+            selected = self._resolve_model_for_request(model)
         elif isinstance(model, str):
             selected = self._resolve_model_by_name(model)
         else:
@@ -2904,6 +3126,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                 task_mode=task_mode,
                 edit_parent_rid=edit_parent_rid,
                 edit_parent_rcid=edit_parent_rcid,
+                yield_partial_reasoning=yield_partial_reasoning,
             )
             try:
                 async for process_output in stream:
@@ -3057,6 +3280,10 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
 
         # Cleanup googleusercontent artifacts
         text = ARTIFACTS_RE.sub("", text)
+        if "<Image" in text:
+            text = ATTACHMENT_IMAGE_TAG_RE.sub("", text)
+            if strip_partial_tag:
+                text = ATTACHMENT_IMAGE_TAG_PARTIAL_RE.sub("", text)
         text, follow_ups = parse_follow_ups(text, strip_partial_tag=strip_partial_tag)
 
         thoughts = get_nested_value(candidate_data, [37, 0, 0]) or ""
@@ -3078,9 +3305,9 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                     )
                 )
 
-        # The positional slot and the sparse key "8" are the same field 7, not the separate
-        # "plain" and "image to image" sources a previous concatenation implied, so only one
-        # of the two is ever populated.
+        # The positional slot and the sparse key "8" refer to the same rich-content
+        # section, not to separate plain and image-to-image sources. Only one form is
+        # populated, so treat them as a single source of generated images.
         generated_images = []
         for img_idx, gen_img_data in enumerate(
             get_nested_value(
@@ -3089,10 +3316,9 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
         ):
             url = get_nested_value(gen_img_data, [0, 3, 3])
             if url:
-                image_id = (
-                    get_nested_value(gen_img_data, [1, 0])
-                    or f"http://googleusercontent.com/image_generation_content/{img_idx}"
-                )
+                image_id = extract_generated_image_id(get_nested_value(gen_img_data, [1]))
+                if not image_id:
+                    image_id = f"http://googleusercontent.com/image_generation_content/{img_idx}"
 
                 generated_images.append(
                     GeneratedImage(
@@ -3180,9 +3406,10 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                     )
                 )
 
-        # An ordinary turn can carry `[cite: N]` markers too, not just a research report,
-        # with the sources published separately as field 43. It happens irregularly - most
-        # turns publish no field 43 at all - so an empty list here is the normal case.
+        # An ordinary turn can carry citation markers too, not just a research report,
+        # with the sources published separately in the rich-content block. It happens
+        # irregularly - most turns publish no citation groups at all - so an empty list
+        # here is the normal case.
         citations = [
             Citation(**source)
             for source in extract_citations(get_rich_content_field(candidate_data, Field.CITATIONS))
@@ -3422,9 +3649,9 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
     ) -> Response:
         """Execute a batch of requests to Gemini API.
 
-        The batch execution model header is parsed as JSPB data, extended with
-        the current client session id as its trailing value, and serialized back
-        into the header string before it is sent.
+        The batch execution model header is parsed from its structured representation,
+        extended with the current client session id as its trailing value, and
+        serialized back into the header string before it is sent.
 
         Parameters
         ----------
@@ -3462,7 +3689,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                 session_uuid=self._sessionid,
                 include_model=selected_model is not None,
             )
-            # batchexecute uses the JSON/JSPB representation; the binary variants
+            # batchexecute uses the JSON representation; the binary variants
             # belong to the processSession WebChannel.
             batch_exec_headers = {
                 key: value
@@ -3482,7 +3709,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                 params=params,
                 headers=request_headers,
                 data={
-                    "at": self.access_token or "",  # Guest sessions have no SNlM0e token
+                    "at": self.access_token or "",  # Guest sessions have no access token
                     "f.req": msgspec.json.encode(
                         [[payload.serialize() for payload in payloads]]
                     ).decode("utf-8"),
@@ -3660,7 +3887,7 @@ class ChatSession:
             `"search"`, `"deep_research"`, or `"guided_learning"`. Selecting multiple
             tools raises an error.
         image_options: `ImageOptions | dict`, optional
-            Single-select aspect ratio/format options for `tool="image"`.
+            Single-select aspect ratio/format/resolution options for `tool="image"`.
         video_options: `VideoOptions | dict`, optional
             Single-select aspect ratio/format options for `tool="video"`.
         music_options: `MusicOptions | dict`, optional
@@ -3730,12 +3957,19 @@ class ChatSession:
 
         ``turn_index`` selects a user prompt in chronological order (0 = oldest
         fetched prompt) and resolves the preceding model turn's ``rid``/``rcid``
-        that the edit context carries in ``conversation[3]``. Leave it
+        that the edit context carries in its request metadata. Leave it
         ``None`` to send empty parent ids (the first-turn edit shape), or
         pass ``rid``/``rcid`` explicitly.
         """
         if not self.cid:
             raise ValueError("edit_prompt requires a chat with an existing chat id.")
+        await self.geminiclient._prepare_generation_request(
+            model=self.model,
+            tool=tool,
+            image_options=image_options,
+            video_options=video_options,
+            music_options=music_options,
+        )
         edit_parent_rid, edit_parent_rcid = await self._resolve_edit_parent(
             turn_index, rid, rcid, history_limit
         )
@@ -3814,6 +4048,13 @@ class ChatSession:
         """Streaming version of :meth:`edit_prompt`."""
         if not self.cid:
             raise ValueError("edit_prompt requires a chat with an existing chat id.")
+        await self.geminiclient._prepare_generation_request(
+            model=self.model,
+            tool=tool,
+            image_options=image_options,
+            video_options=video_options,
+            music_options=music_options,
+        )
         edit_parent_rid, edit_parent_rcid = await self._resolve_edit_parent(
             turn_index, rid, rcid, history_limit
         )
@@ -3878,7 +4119,7 @@ class ChatSession:
             `"music"`, `"canvas"`, `"search"`, `"deep_research"`, or
             `"guided_learning"`.
         image_options: `ImageOptions | dict`, optional
-            Single-select aspect ratio/format options for `tool="image"`.
+            Single-select aspect ratio/format/resolution options for `tool="image"`.
         video_options: `VideoOptions | dict`, optional
             Single-select aspect ratio/format options for `tool="video"`.
         music_options: `MusicOptions | dict`, optional

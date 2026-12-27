@@ -208,7 +208,7 @@ class ResearchMixin:
         """Poll the conversation until the research report appears, or until timeout.
 
         Progress is not reported while the task runs. Gemini exposes no task entity for
-        this flow: the task id field holds the literal "agency-placeholder-task-id" from
+        this flow: the task id holds the literal "agency-placeholder-task-id" from
         the moment research starts until the report lands, both task-listing RPCs stay
         empty throughout, and no id appears anywhere in the raw stream - so there is
         nothing to poll for status with. The report's own arrival is the only signal.

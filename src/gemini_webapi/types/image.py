@@ -1,5 +1,6 @@
 import hashlib
 import mimetypes
+import re
 from datetime import datetime
 from pathlib import Path
 from textwrap import shorten
@@ -13,6 +14,9 @@ from pydantic import Field as PydanticField
 
 from gemini_webapi.constants import BROWSER_TYPE, Headers, format_http_version
 from gemini_webapi.utils import logger
+
+_IMAGE_SIZE_SUFFIX_RE = re.compile(r"=(?:s\d+-(?:rw|rj)|d-I)(?:\?.*)?$")
+_CDN_POINTER_MAX_HOPS = 5
 
 
 class Image(BaseModel):
@@ -116,16 +120,13 @@ class Image(BaseModel):
             if close_client:
                 await req_client.close()
 
-    async def _perform_save(
-        self, req_client: AsyncSession, path_obj: Path, filename: str, verbose: bool
+    def _store_response(
+        self,
+        response: Any,
+        path_obj: Path,
+        filename: str,
+        verbose: bool,
     ) -> str:
-        """Base implementation: simple download."""
-        response = await req_client.get(self.url, headers=Headers.REFERER.value)
-        if verbose:
-            logger.debug(
-                f"HTTP Request: GET {self.url} [{response.status_code}] (HTTP/{format_http_version(response.http_version)})"
-            )
-
         if response.status_code != 200:
             raise HTTPError(f"Error downloading image: {response.status_code} {response.reason}")
         path_obj_file = Path(filename)
@@ -141,6 +142,17 @@ class Image(BaseModel):
             logger.info(f"Image saved as {dest.resolve()}")
 
         return str(dest.resolve())
+
+    async def _perform_save(
+        self, req_client: AsyncSession, path_obj: Path, filename: str, verbose: bool
+    ) -> str:
+        """Base implementation: simple download."""
+        response = await req_client.get(self.url, headers=Headers.REFERER.value)
+        if verbose:
+            logger.debug(
+                f"HTTP Request: GET {self.url} [{response.status_code}] (HTTP/{format_http_version(response.http_version)})"
+            )
+        return self._store_response(response, path_obj, filename, verbose)
 
 
 class WebImage(Image):
@@ -175,9 +187,88 @@ class GeneratedImage(Image):
     rid: str = ""
     rcid: str = ""
     image_id: str = ""
-    # Raw generated-image metadata used to build the full-size request body.
+    # Generated-image metadata used to build the full-size request body.
     raw_generation_data: Any = PydanticField(default=None, exclude=True, repr=False)
     raw_generation_index: int = PydanticField(default=0, exclude=True, repr=False)
+
+    @staticmethod
+    def _is_image_response(response: Any) -> bool:
+        if response.status_code != 200:
+            return False
+        content_type = response.headers.get("content-type", "").split(";")[0].strip().lower()
+        if content_type.startswith("image/") or content_type in {
+            "application/octet-stream",
+            "binary/octet-stream",
+        }:
+            return True
+        if not content_type:
+            pointer = (getattr(response, "text", "") or "").strip()
+            return not pointer.startswith(("http://", "https://"))
+        return False
+
+    @staticmethod
+    def _unexpected_response_error(response: Any) -> HTTPError:
+        content_type = (
+            response.headers.get("content-type", "").split(";")[0].strip().lower() or "unknown"
+        )
+        return HTTPError(
+            "Error downloading image: expected an image response, got "
+            f"{response.status_code} {response.reason} ({content_type})"
+        )
+
+    def _preview_size_suffix(self) -> str:
+        try:
+            dimensions = self.raw_generation_data[0][3][15]
+        except (TypeError, IndexError, KeyError):
+            dimensions = None
+        if isinstance(dimensions, list) and dimensions:
+            width = dimensions[0] if isinstance(dimensions[0], int) else 0
+            height = dimensions[1] if len(dimensions) > 1 and isinstance(dimensions[1], int) else 0
+            if max(width, height) >= 2048:
+                return "s2048-rw"
+        return "s1024-rw"
+
+    def _cdn_url(self, base_url: str, suffix: str) -> str:
+        authuser = getattr(self.client_ref, "authuser", 0) if self.client_ref else 0
+        if not isinstance(authuser, int) or authuser < 0:
+            authuser = 0
+        query = f"authuser={authuser}&alr=yes" if authuser else "alr=yes"
+        return f"{base_url}={suffix}?{query}"
+
+    async def _fetch_cdn_response(
+        self,
+        req_client: AsyncSession,
+        url: str,
+        verbose: bool = False,
+    ) -> Any:
+        """Follow the CDN's text/plain pointers until the image binary is returned."""
+        response = await req_client.get(url, headers=Headers.REFERER.value)
+        if verbose:
+            logger.debug(
+                f"HTTP Request: GET {url} [{response.status_code}] "
+                f"(HTTP/{format_http_version(response.http_version)})"
+            )
+        for _ in range(_CDN_POINTER_MAX_HOPS):
+            if not self._is_image_response(response):
+                if response.status_code != 200:
+                    return response
+                content_type = (
+                    response.headers.get("content-type", "").split(";")[0].strip().lower()
+                )
+                if not content_type.startswith("text/") and content_type:
+                    return response
+                pointer = (response.text or "").strip()
+                if not pointer.startswith(("http://", "https://")):
+                    return response
+                response = await req_client.get(pointer, headers=Headers.REFERER.value)
+                if verbose:
+                    logger.debug(
+                        f"HTTP Request: GET {pointer} [{response.status_code}] "
+                        f"(HTTP/{format_http_version(response.http_version)})"
+                    )
+                continue
+            return response
+        return response
 
     # @override
     async def _perform_save(
@@ -209,8 +300,10 @@ class GeneratedImage(Image):
             Absolute path of the saved image if successfully saved.
 
         """
+        base_url = _IMAGE_SIZE_SUFFIX_RE.sub("", self.url)
         if full_size:
             if all([self.client_ref, self.cid, self.rid, self.rcid, self.image_id]):
+                original_url = None
                 try:
                     original_url = await self.client_ref._get_full_size_image(
                         cid=self.cid,
@@ -220,34 +313,55 @@ class GeneratedImage(Image):
                         image_data=self.raw_generation_data,
                         image_index=self.raw_generation_index,
                     )
-                    if original_url:
-                        req_url = f"{original_url}=d-I?alr=yes"
-
-                        response = await req_client.get(req_url, headers=Headers.REFERER.value)
-                        response.raise_for_status()
-                        url_text = response.text
-
-                        response = await req_client.get(url_text, headers=Headers.REFERER.value)
-                        response.raise_for_status()
-                        self.url = response.text
-
-                        return await super()._perform_save(req_client, path_obj, filename, verbose)
-
                 except Exception as e:
                     logger.debug(
                         f"Failed to fetch full size image URL via RPC: {e}, falling back to default URL suffix."
                     )
+                if original_url:
+                    req_url = self._cdn_url(original_url, "d-I")
+                    try:
+                        response = await self._fetch_cdn_response(
+                            req_client, req_url, verbose=verbose
+                        )
+                    except Exception as e:
+                        logger.debug(
+                            f"Failed to fetch full size image from CDN: {e}, falling back to default URL suffix."
+                        )
+                    else:
+                        if self._is_image_response(response):
+                            return self._store_response(response, path_obj, filename, verbose)
+                        logger.debug(
+                            "Full size image request returned "
+                            f"{response.status_code} {response.reason}, falling back to default URL suffix."
+                        )
 
-            if "=s1024-rj" in self.url:
-                self.url = self.url.replace("=s1024-rj", "=s2048-rj")
-            elif "=s2048-rj" not in self.url:
-                self.url += "=s2048-rj"
-        elif "=s2048-rj" in self.url:
-            self.url = self.url.replace("=s2048-rj", "=s1024-rj")
-        elif "=s1024-rj" not in self.url:
-            self.url += "=s1024-rj"
+            fallback_url = self._cdn_url(base_url, "s2048-rw")
+            try:
+                response = await self._fetch_cdn_response(req_client, fallback_url, verbose=verbose)
+            except Exception as e:
+                logger.debug(f"Failed to fetch sized image URL: {e}")
+                raise
+            if self._is_image_response(response):
+                return self._store_response(response, path_obj, filename, verbose)
+            logger.debug(
+                "Sized image request returned "
+                f"{response.status_code} {response.reason}; no legacy fallback is used."
+            )
+            raise self._unexpected_response_error(response)
 
-        return await super()._perform_save(req_client, path_obj, filename, verbose)
+        preview_url = self._cdn_url(base_url, self._preview_size_suffix())
+        try:
+            response = await self._fetch_cdn_response(req_client, preview_url, verbose=verbose)
+        except Exception as e:
+            logger.debug(f"Failed to fetch preview image URL: {e}")
+            raise
+        if self._is_image_response(response):
+            return self._store_response(response, path_obj, filename, verbose)
+        logger.debug(
+            "Preview image request returned "
+            f"{response.status_code} {response.reason}; no legacy fallback is used."
+        )
+        raise self._unexpected_response_error(response)
 
     async def edit(self, prompt: str, **kwargs) -> Any:
         """Edit this generated image in the conversation."""

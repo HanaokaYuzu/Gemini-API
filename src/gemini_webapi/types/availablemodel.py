@@ -51,12 +51,12 @@ class AvailableModel(BaseModel):
     capacity: `int`
         Internal tier/capacity value.
     capacity_field: `int`
-        Internal proto field number.
+        Internal selector used when building request headers.
     model_number: `int`
-        Internal model number mirrored into generation request payloads.
+        Internal numeric model identifier mirrored into generation requests.
     mode_category: `int`
-        Web mode category sent in request field 80 (Hydrogen=1, Neon=3,
-        Carbon=8, Auto=4). ``0`` leaves the field out.
+        Web mode category used when building model-selection headers
+        (Hydrogen=1, Neon=3, Carbon=8, Auto=4). ``0`` leaves the category out.
     is_available: `bool`, optional
         Whether this session may select the model. True for every model an account is shown;
         false for all but the default model of a guest session. Defaults to `True`.
@@ -101,24 +101,23 @@ class AvailableModel(BaseModel):
 
     @staticmethod
     def compute_capacity(tier_flags: list, capability_flags: list) -> tuple[int, int]:
-        """Derive the model-header capacity field from account flags.
+        """Derive the model-header capacity value from account flags.
 
-        ``tier`` (proto field 12) is derived from ``part_body[16]`` and
-        ``part_body[17]``; ``promo`` (proto field 13) comes from tier flags
-        21/22. Tier 3 and 6 override promo; other tiers defer to a non-zero
-        promo. Proto fields 12 and 13 form a oneof.
+        The capacity selector and promo value are derived from the account tier
+        and capability flags reported by the status response. Higher-priority
+        tiers override promo; other tiers defer to a non-zero promo.
 
         Parameters
         ----------
         tier_flags : `list`
-            Account tier flags from `part_body[16]`.
+            Account tier flags from the status response.
         capability_flags : `list`
-            Account capabilities from `part_body[17]`.
+            Account capability flags from the status response.
 
         Returns
         -------
         `tuple[int, int]`
-            A tuple of (value, proto_field) for header construction.
+            A tuple of (value, selector) for header construction.
 
         """
         if 16 in tier_flags or 106 in capability_flags:
@@ -213,7 +212,7 @@ class AvailableModel(BaseModel):
         unavailable: bool = False,
         slug: str = "",
     ) -> "AvailableModel | None":
-        """Dynamically construct an :class:`AvailableModel` instance from a single model list item in RPC part_body[15].
+        """Dynamically construct an :class:`AvailableModel` from a model list entry in the status response.
 
         Pass `unavailable` for a model this session may not select - every model but the first
         for a guest. It is the only thing that clears `is_available`.
@@ -258,13 +257,10 @@ class AvailableModel(BaseModel):
             model_number=mode_name_number,
         )
         raw_thinking = get_nested_value(model_data, [15])
-        if isinstance(raw_thinking, bool):
-            thinking = raw_thinking
-        else:
-            thinking = any(
-                token in f"{category_name} {display_name}".lower()
-                for token in ("neon", "thinking", "carbon")
-            )
+        thinking = raw_thinking is True or any(
+            token in f"{category_name} {display_name} {model_name} {slug}".lower()
+            for token in ("neon", "thinking", "carbon")
+        )
         mode_category = model_number if isinstance(model_number, int) and model_number > 0 else 0
         if not mode_category:
             mode_text = f"{category_name} {display_name} {slug}".lower()

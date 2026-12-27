@@ -1,11 +1,11 @@
 """Thinking levels exposed by the Gemini web frontend.
 
-The web UI offers a three-level control. The values below are the protobuf
-enum values sent in request field 81:
+The web UI offers a three-level control. The values below map to the internal
+request values sent for each level:
 
-* ``low``    -> ``THINKING_LEVEL_STANDARD`` (1)
-* ``medium`` -> ``THINKING_LEVEL_MEDIUM`` (4)
-* ``high``   -> ``THINKING_LEVEL_EXTENDED`` (2)
+* ``low``    -> ``THINKING_LEVEL_STANDARD``
+* ``medium`` -> ``THINKING_LEVEL_MEDIUM``
+* ``high``   -> ``THINKING_LEVEL_EXTENDED``
 """
 
 from enum import StrEnum
@@ -19,7 +19,7 @@ class ThinkingLevel(StrEnum):
     HIGH = "high"
 
 
-# Request field 81 values for each thinking level.
+# Internal request values for each thinking level.
 _THINKING_LEVEL_FIELDS = {
     ThinkingLevel.LOW: 1,
     ThinkingLevel.MEDIUM: 4,
@@ -43,7 +43,7 @@ def resolve_thinking_level(value: "ThinkingLevel | str | None") -> ThinkingLevel
 
 
 def thinking_level_field(value: "ThinkingLevel | str | None") -> int:
-    """Return the request field 81 value for a thinking level.
+    """Return the internal request value for a thinking level.
 
     ``None`` maps to ``low``, the web UI's default selection.
     """

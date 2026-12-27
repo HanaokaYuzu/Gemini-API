@@ -22,6 +22,7 @@ from gemini_webapi.types import (
 from gemini_webapi.utils import (
     extract_deep_research_document,
     extract_deep_research_plan,
+    extract_generated_image_id,
     get_nested_value,
     get_rich_content_field,
     logger,
@@ -39,9 +40,8 @@ def _collect_image_metadata(node: Any) -> list[list[Any]]:
         return found
     if (
         len(node) >= 10
-        and isinstance(node[1], list)
+        and isinstance(node[1], (list, str))
         and node[1]
-        and isinstance(node[1][0], str)
         and isinstance(node[3], list)
         and bool(node[3])
     ):
@@ -53,14 +53,14 @@ def _collect_image_metadata(node: Any) -> list[list[Any]]:
 
 
 def _enrich_generated_images(generated_images: list[Any], conv_turn: Any) -> None:
-    """Attach full image metadata (description/token) from wrapper field 12."""
+    """Attach full image metadata (description/token) from the turn wrapper."""
     entries = _collect_image_metadata(get_nested_value(conv_turn, [3, 12]))
     if not entries:
         return
     by_id: dict[str, list[Any]] = {}
     for entry in entries:
-        image_id = get_nested_value(entry, [1, 0])
-        if isinstance(image_id, str) and image_id:
+        image_id = extract_generated_image_id(get_nested_value(entry, [1]))
+        if image_id:
             by_id[image_id] = entry
     for image in generated_images:
         image_id = getattr(image, "image_id", "")
@@ -459,7 +459,7 @@ class ChatMixin:
                         elif completion_status == 1 or has_progress_signal:
                             # Still generating / searching / thinking. Status 1 is
                             # in-progress even when rich content has no progress
-                            # field yet.
+                            # metadata yet.
                             logger.debug(
                                 f"[read_chat] Gemini is still working on the response for {cid!r}. Continuing to wait..."
                             )

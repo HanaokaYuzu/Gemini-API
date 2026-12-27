@@ -556,9 +556,8 @@ class ProcessSessionClient:
         edit_parent_rcid: str,
     ) -> None:
         if edit:
-            # Edit-prompt requests carry the conversation id in field 3 with
-            # empty metadata containers, omit turn index 18, and mark the
-            # branch request with field 73=2.
+            # Edit-prompt requests carry the conversation id in their edit
+            # branch, omit the turn index, and use the branch marker.
             if cid:
                 conversation[3] = {
                     1: cid,
@@ -1031,8 +1030,8 @@ def _decode_payload_string(value: str, event: ProcessSessionEvent) -> None:
     except ValueError:
         return
 
-    # Resolve the response container once; every field lookup below would
-    # otherwise re-parse the same nested protobuf bytes from the root message.
+    # Resolve the response container once; repeated lookups would otherwise
+    # re-parse the same nested protobuf bytes from the root message.
     container = get_path(message, [2, 7, 1, 4, 4])
     if not isinstance(container, dict):
         event.raw = raw
@@ -1054,7 +1053,7 @@ def _decode_payload_string(value: str, event: ProcessSessionEvent) -> None:
     if conversation_token := get_string(container, [26]):
         event.conversation_token = conversation_token
 
-    # Candidate proto field 5 mirrors the JSPB candidate array. Convert it back
+    # Candidate data mirrors the structured candidate array. Convert it back
     # to that shape so the shared rich-content parsers work unchanged.
     if isinstance(candidate_message, dict) and candidate_message:
         candidate = _candidate_to_jspb(candidate_message)
@@ -1064,8 +1063,8 @@ def _decode_payload_string(value: str, event: ProcessSessionEvent) -> None:
         if candidate_rcid := _jspb_string(candidate, [0]):
             event.rcid = candidate_rcid
 
-    # Candidate field 9.1 is the completion status: 1 while streaming,
-    # 2 when the turn is complete.
+    # Candidate completion status: streaming while in progress, completed once
+    # the turn is finished.
     if isinstance(candidate_message, dict) and get_path(candidate_message, [9, 1]) == 2:
         event.done = True
 
@@ -1082,7 +1081,7 @@ def _decode_payload_string(value: str, event: ProcessSessionEvent) -> None:
 
 
 def _proto_messages(value: Any) -> list[dict[int, Any]]:
-    """Normalize a protobuf field value (bytes / dict / repeated list)."""
+    """Normalize a protobuf value (bytes / dict / repeated list)."""
     items = value if isinstance(value, list) else [value]
     out: list[dict[int, Any]] = []
     for item in items:
@@ -1112,7 +1111,7 @@ def _proto_text(value: Any) -> str:
 def _extract_task_progress(
     message: dict[int, Any], *, container: dict[int, Any] | None = None
 ) -> list[dict[str, Any]]:
-    """Extract processSession streaming task progress from root field 7."""
+    """Extract processSession streaming task progress from an event frame."""
     if container is None:
         container = get_path(message, [2, 7, 1, 4, 4])
     if not isinstance(container, dict):
@@ -1188,7 +1187,7 @@ def _repeated_message_jspb(value: Any, schema: dict[int, Any] | None = None) -> 
     return [_force_message(value, schema)]
 
 
-# Known nested protobuf fields must be parsed as messages explicitly: a nested
+# Known nested protobuf entries must be parsed as messages explicitly: a nested
 # message whose bytes happen to be printable UTF-8 (for example a text payload
 # of 32 characters, encoded with tag 0x0a and length byte 0x20) must not be
 # mistaken for plain text.
@@ -1212,11 +1211,11 @@ _RICH_CONTENT_SCHEMA: dict[int, Any] = {
 
 
 def _rich_content_to_jspb(rich: dict[int, Any]) -> list[Any]:
-    """Convert candidate field 13 to the JSPB rich-content array layout.
+    """Convert candidate rich-content metadata to the structured array layout.
 
-    The response parsers index the rich-content block with 0-based JSPB indexes
-    (proto field N maps to index N-1). Fields the parser iterates over are kept
-    as arrays even when the protobuf carries a single entry.
+    The response parsers index the rich-content block with 0-based positional
+    indexes. Repeated entries the parser iterates over are kept as arrays even
+    when the protobuf carries a single entry.
     """
     result = _message_to_jspb(rich, _RICH_CONTENT_SCHEMA)
 
@@ -1273,8 +1272,8 @@ def _rich_content_to_jspb(rich: dict[int, Any]) -> list[Any]:
                     else _jspb_value(url_raw)
                 )
             ensure_index(56)
-            # read_chat exposes field 57 as a list of artifact entries while
-            # the processSession proto carries a single entry message.
+            # read_chat exposes this artifact metadata as a list of artifact entries
+            # while the processSession message carries a single entry message.
             result[56] = [payload]
         else:
             ensure_index(56)
@@ -1288,8 +1287,8 @@ def _candidate_to_jspb(candidate_message: dict[int, Any]) -> list[Any]:
     rich = _as_message(rich_raw) if rich_raw is not None else None
     fields = candidate_message
     if rich is not None:
-        # Field 13 is converted separately below; skip it in the generic pass
-        # so large rich-content payloads are not parsed twice.
+        # Rich content is converted separately below; skip it in the generic pass
+        # so large payloads are not parsed twice.
         fields = {number: value for number, value in candidate_message.items() if number != 13}
     candidate = _message_to_jspb(fields, _CANDIDATE_SCHEMA)
     if rich is not None:
@@ -1315,7 +1314,7 @@ def _force_message(value: Any, schema: dict[int, Any] | None = None) -> Any:
 
 
 def _message_to_jspb(message: dict[int, Any], schema: dict[int, Any] | None = None) -> list[Any]:
-    """Convert a parsed protobuf message into a JSPB-style array."""
+    """Convert a parsed protobuf message into a structured array."""
     if not message:
         return []
     result: list[Any] = [None] * max(message)

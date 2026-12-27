@@ -15,8 +15,8 @@ def _parse_timestamp(value: Any) -> datetime | None:
     """Parse a task/progress timestamp (microseconds or seconds epoch)."""
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         number = float(value)
-        # Task progress uses microsecond epochs; goal timestamps use protobuf
-        # {seconds, nanos} arrays.
+        # Task progress uses microsecond epochs; goal timestamps use structured
+        # timestamp values.
         if number > 1e14:
             number /= 1_000_000.0
         elif number > 1e11:
@@ -51,7 +51,7 @@ class TaskProgressStep(BaseModel):
 
 
 class TaskProgressEvent(BaseModel):
-    """One task-progress event from candidate field 4."""
+    """One task-progress event from candidate metadata."""
 
     steps: list[TaskProgressStep] = []
     summary: str = ""
@@ -107,7 +107,7 @@ class TaskProgress(BaseModel):
 
     @classmethod
     def from_stream_events(cls, events: list[dict[str, Any]]) -> TaskProgress | None:
-        """Build progress from decoded processSession field-7 progress frames."""
+        """Build progress from decoded processSession progress frames."""
         if not events:
             return None
         parsed: list[TaskProgressEvent] = []
@@ -245,7 +245,7 @@ class RemySchedule(BaseModel):
         enabled: bool | None = None,
         human_schedule: str | None = None,
     ) -> list[Any]:
-        """Build the schedule update array preserving unknown fields."""
+        """Build the schedule update array preserving unknown entries."""
         payload: list[Any] = list(self.raw[:25])
         while len(payload) < 25:
             payload.append(None)

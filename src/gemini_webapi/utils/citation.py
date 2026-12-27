@@ -3,8 +3,8 @@
 Citations are not a deep research feature - an ordinary chat turn can carry them too, if
 irregularly. The layout is the same wherever they appear, so this lives outside
 `research.py` and takes the container it is given rather than knowing where to look:
-field 43 of a candidate's rich content block for a chat turn, of `[17][1]` or `[5]` for a
-research document.
+citation groups in a candidate's rich-content block for a chat turn, or inside a
+research document's source containers.
 """
 
 import re

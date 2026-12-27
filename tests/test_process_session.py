@@ -5,7 +5,7 @@ import base64
 import hashlib
 import json
 import unittest
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from curl_cffi.requests import AsyncSession, Cookies, Response
@@ -394,6 +394,51 @@ class TestAvailableModelSlug(unittest.TestCase):
             client._model_registry[model.model_id] = model
             assert client.resolve_model(localized_alias) is model
 
+    def test_localized_neon_model_defaults_to_thinking_enabled(self):
+        model = AvailableModel.from_rpc(
+            [
+                "e6fa609c3fa255c0",
+                "Suy nghĩ",
+                "Phân tích sâu hơn",
+                None,
+                None,
+                None,
+                None,
+                False,
+                "",
+                4,
+                "Suy nghĩ",
+                "Phân tích sâu hơn",
+                "Phân tích sâu hơn",
+                None,
+                None,
+                False,
+                "",
+                3,
+            ],
+            slug="gemini-neon",
+        )
+        assert model is not None
+        assert model.thinking is True
+
+        from gemini_webapi.utils.process_session import ProcessSessionClient
+
+        session = ProcessSessionClient(
+            client=cast(Any, GeminiClient().client or object()),
+            language="vi",
+            build_label="boq_gemini-web-uiserver_20261218.13_p0",
+            server_token="",
+            api_key="",
+            timezone="Asia/Saigon",
+        )
+        message = parse_message(session._context_payload(model, None, False, None))
+        conversation = get_path(message, [1, 8, 5, 1])
+        assert conversation[81] == 1
+
+        headers = session._model_headers(model, None)
+        header_bin = parse_message(base64.b64decode(headers["x-goog-ext-525001261-bin"]))
+        assert header_bin.get(16) == 1
+
     def test_thinking_level_values_match_captured_web_enum(self):
         assert thinking_level_field(ThinkingLevel.LOW) == 1
         assert thinking_level_field("medium") == 4
@@ -654,6 +699,42 @@ class TestProcessSessionParsing(unittest.TestCase):
         parsed = client._parse_candidate(jspb, "c_1", "r_1", "rc_123")
         assert parsed[1] == thoughts
 
+    def test_generated_image_id_from_string_artifact_and_tag_cleanup(self):
+        client = GeminiClient()
+        raw_gen = [
+            [
+                None,
+                None,
+                None,
+                [None, 1, "watermarked_img_1.png", "https://img.test/1", None, "tok"],
+            ],
+            "\n<http://googleusercontent.com/image_generation_content/0_1171",
+            None,
+            [24],
+            None,
+            None,
+            None,
+            None,
+            "im_token",
+        ]
+        candidate_data: list[Any] = [None] * 13
+        candidate_data[0] = "rc_1"
+        candidate_data[1] = [
+            'Here is the image.\n\n<Image alt="A solid purple triangle" src="image_generation_content/123"/>'
+        ]
+        generation_info: list[Any] = [None] * 8
+        generation_info[7] = [[raw_gen]]
+        candidate_data[12] = generation_info
+        parsed = client._parse_candidate(candidate_data, "c_1", "r_1", "rc_1")
+        assert parsed[0].strip() == "Here is the image."
+        assert "<Image" not in parsed[0]
+        generated = parsed[3]
+        assert len(generated) == 1
+        assert (
+            generated[0].image_id == "http://googleusercontent.com/image_generation_content/0_1171"
+        )
+        assert generated[0].url == "https://img.test/1"
+
     def test_rotation_and_cc_refresh_do_not_change_botguard_identity(self):
         client = GeminiClient(
             cookies=(
@@ -750,6 +831,30 @@ def _usage_payload() -> str:
 
 
 class TestLiveUsageInfo(unittest.IsolatedAsyncioTestCase):
+    async def test_fetch_usage_info_auto_initializes_uninitialized_client(self):
+        client = GeminiClient()
+        session = MagicMock(spec=AsyncSession)
+        session.get = AsyncMock(return_value=_usage_response(200, _usage_payload()))
+
+        async def fake_init(current):
+            current.client = session
+            current._running = True
+
+        init_mock = AsyncMock(side_effect=fake_init)
+        with (
+            patch("gemini_webapi.utils.decorators._init_client", init_mock),
+            patch.object(
+                GeminiClient,
+                "_resolve_usage_query_signature",
+                AsyncMock(return_value=_USAGE_TEST_SIGNATURE),
+            ),
+        ):
+            usage = await client.fetch_usage_info()
+
+        init_mock.assert_awaited_once()
+        session.get.assert_awaited_once()
+        assert usage["subscription_tier"] == "TIER1"
+
     async def test_fetch_usage_info_discovers_live_signature_and_parses_pools(self):
         client = GeminiClient()
         requested: list[str] = []

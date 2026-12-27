@@ -16,6 +16,7 @@ from .get_access_token import InitSession, get_access_token
 from .load_browser_cookies import load_browser_cookies
 from .logger import logger, set_log_level
 from .parsing import (
+    extract_generated_image_id,
     extract_json_from_response,
     extract_json_payload_from_response,
     get_delta_by_fp_len,

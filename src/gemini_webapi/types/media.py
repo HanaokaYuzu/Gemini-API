@@ -1,15 +1,8 @@
 """Tool and media-generation option models for the Gemini web UI.
 
 The web frontend lets the user enable one tool at a time from the input
-companion menu:
-
-* ``image`` (mode 14)
-* ``video`` (mode 11)
-* ``music`` (mode 21)
-* ``canvas`` (mode 2)
-* ``search`` (mode 13)
-* ``deep_research`` (mode 1)
-* ``guided_learning`` (mode 24)
+companion menu: image, video, music, Canvas, Google Search, Deep Research,
+and Guided Learning.
 
 Image/video/music expose single-select companion options.  The models here
 validate those single-select rules before the request is built.
@@ -36,6 +29,44 @@ class MediaTool(StrEnum):
     GUIDED_LEARNING = "guided_learning"
 
 
+class MediaOption(BaseModel):
+    """One selectable choice inside a :class:`MediaOptionGroup`.
+
+    Examples are a specific aspect ratio, output format, resolution, duration,
+    vocal style or genre.  Each option carries its identifier, localized title,
+    optional subtitle, and whether it is the group's default choice.  A
+    ``MediaOption`` does not describe the tool itself; its parent
+    ``MediaOptionGroup`` does.  Only options enabled for the current account
+    are included.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    feature_id: int
+    title: str
+    is_default: bool = False
+    subtitle: str | None = None
+
+
+class MediaOptionGroup(BaseModel):
+    """One server-driven group of selectable options for a media tool.
+
+    A tool can have several independent groups, for example aspect ratio,
+    output format and resolution for image or video creation.  The group owns
+    the localized group title, the associated tool/mode, and the tuple of
+    :class:`MediaOption` entries enabled for the account.  Groups that are not
+    available for the current account are omitted.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    feature_id: int
+    title: str
+    mode: int
+    tool: MediaTool | None = None
+    options: tuple[MediaOption, ...] = ()
+
+
 class ImageAspectRatio(StrEnum):
     """Aspect ratios offered by the image-creation companion."""
 
@@ -51,6 +82,22 @@ class ImageFormat(StrEnum):
 
     IMAGE = "image"
     GIF = "gif"
+
+
+class ImageResolution(StrEnum):
+    """Output resolutions offered by the image-creation companion when exposed."""
+
+    ONE_K = "1K"
+    TWO_K = "2K"
+
+    @classmethod
+    def _missing_(cls, value: object) -> ImageResolution | None:
+        if isinstance(value, str):
+            normalized = value.strip().upper()
+            for member in cls:
+                if member.value == normalized:
+                    return member
+        return None
 
 
 class VideoAspectRatio(StrEnum):
@@ -132,12 +179,15 @@ class _MediaOptions(BaseModel):
 class ImageOptions(_MediaOptions):
     """Options for ``MediaTool.IMAGE``.
 
-    If omitted, the web client sends no option fields and the server uses
-    its defaults: ``1:1`` aspect ratio and a normal image output.
+    If omitted, the web client sends no explicit options and the server uses
+    its defaults: ``1:1`` aspect ratio and a normal image output. ``resolution``
+    selects ``1K`` or ``2K`` output on accounts whose live web option groups
+    expose the resolution control.
     """
 
     aspect_ratio: ImageAspectRatio | None = None
     format: ImageFormat | None = None
+    resolution: ImageResolution | None = None
 
 
 class VideoOptions(_MediaOptions):
@@ -154,7 +204,7 @@ class VideoOptions(_MediaOptions):
 class MusicOptions(_MediaOptions):
     """Options for ``MediaTool.MUSIC``.
 
-    If omitted, the web client sends no option fields (the server chooses
+    If omitted, the web client sends no explicit options (the server chooses
     the defaults from the prompt; effectively custom duration/vocals/genre).
     """
 

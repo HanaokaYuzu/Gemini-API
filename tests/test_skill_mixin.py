@@ -137,6 +137,45 @@ class TestSkillMixin(unittest.IsolatedAsyncioTestCase):
         assert updated.id == "skill_1"
         assert updated.instructions == "New instructions"
 
+    async def test_skill_create_and_update_auto_initialize_before_upload(self):
+        for operation in ("create", "update"):
+            start = MagicMock(spec=Response)
+            start.status_code = 200
+            start.headers = {
+                "x-goog-upload-url": "https://contribution.usercontent.google.com/upload/next"
+            }
+            finalize = MagicMock(spec=Response)
+            finalize.status_code = 200
+            finalize.text = "/contrib_service/uploads/agent_skills/path"
+            session = MagicMock()
+            session.post = AsyncMock(side_effect=[start, finalize])
+            batch = AsyncMock(
+                return_value=_rpc_response(GRPC.CREATE_OR_UPDATE_SKILL, ["skill_new"])
+            )
+            client = GeminiClient()
+
+            async def fake_init(current, session=session):
+                current.client = session
+                current._running = True
+
+            init_mock = AsyncMock(side_effect=fake_init)
+            with (
+                patch("gemini_webapi.utils.decorators._init_client", init_mock),
+                patch.object(GeminiClient, "_batch_execute", batch),
+            ):
+                if operation == "create":
+                    created = await client.create_skill("Test Skill", "Desc", "Instr")
+                    assert created.id == "skill_new"
+                else:
+                    updated = await client.update_skill(
+                        Skill(id="skill_1", name="my-skill", enabled=True),
+                        instructions="New instructions",
+                    )
+                    assert updated.id == "skill_new"
+
+            init_mock.assert_awaited_once()
+            assert session.post.await_count == 2
+
     async def test_set_skill_enabled_uses_smuxte_with_empty_archive_path(self):
         batch = AsyncMock(return_value=_rpc_response(GRPC.CREATE_OR_UPDATE_SKILL, ["skill_1"]))
         client = GeminiClient()

@@ -83,11 +83,11 @@ class InitSession(NamedTuple):
     Attributes
     ----------
     access_token: `str | None`
-        The "SNlM0e" value. Guest sessions have none.
+        The access token used for authenticated requests. Guest sessions have none.
     build_label: `str | None`
-        Frontend build label sent back as the `bl` request parameter.
+        Frontend build label sent with requests.
     session_id: `str | None`
-        Frontend session id sent back as the `f.sid` request parameter.
+        Frontend session identifier sent with requests.
     language: `str | None`
         Account language.
     push_id: `str | None`
@@ -106,9 +106,9 @@ class InitSession(NamedTuple):
         Stable cache identity used instead of ``base_psid``, such as the dedicated
         browser-imported cookie cache key.
     obfuscated_gaia_id: `str | None`
-        Obfuscated Gaia ID from the ``W3Yyqf`` config field.
+        Obfuscated Gaia ID from the init page configuration.
     upload_base_url: `str | None`
-        Upload base URL from the ``h1eoVe`` config field.
+        Upload base URL from the init page configuration.
     rotation_settings: `RotationSettings | None`
         Cookie rotation page URL and parameters from the init page config.
 
@@ -503,7 +503,7 @@ async def get_access_token(
     live_jar: Cookies | None = None,
 ) -> InitSession:
     """Send a get request to gemini.google.com for each group of available cookies and return
-    the value of "SNlM0e" as access token on the first successful request.
+    the access token on the first successful request.
 
     Cookie groups are tried offline first, in order of freshness: cached cookies, then user
     provided cookies, then local browser cookies. Only if all of them fail does the client

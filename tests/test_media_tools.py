@@ -2,14 +2,18 @@
 
 import asyncio
 import inspect
+import json
 import unittest
 from contextlib import contextmanager
+from types import SimpleNamespace
 from typing import Any, cast
+from unittest.mock import AsyncMock, patch
 
 from curl_cffi.requests import AsyncSession
 from pydantic import ValidationError
 
 from gemini_webapi import GeminiClient
+from gemini_webapi.constants import GRPC
 from gemini_webapi.types import (
     AvailableModel,
     Candidate,
@@ -18,6 +22,7 @@ from gemini_webapi.types import (
     GeneratedGif,
     ImageFormat,
     ImageOptions,
+    ImageResolution,
     MediaTool,
     ModelOutput,
     MusicDuration,
@@ -31,6 +36,8 @@ from gemini_webapi.utils.media_tools import (
     extract_canvas_artifacts,
     extract_follow_ups,
     parse_follow_ups,
+    parse_media_availability,
+    parse_media_option_groups,
     resolve_follow_up,
     resolve_media_selection,
     strip_follow_up_tags,
@@ -55,6 +62,17 @@ def _raises(exc_type):
     except exc_type:
         return
     raise AssertionError(f"expected {exc_type.__name__}")
+
+
+@contextmanager
+def _raises_value_error(match: str):
+    try:
+        yield
+    except ValueError as exc:
+        if match not in str(exc):
+            raise AssertionError(f"expected {match!r} in {str(exc)!r}") from exc
+        return
+    raise AssertionError(f"expected ValueError containing {match!r}")
 
 
 def _model() -> AvailableModel:
@@ -108,6 +126,97 @@ def _conversation(
     conversation = get_path(message, [1, 8, 5, 1])
     app_flags = get_path(message, [1, 1, 5])
     return message, conversation, app_flags
+
+
+def _raw_option(feature_id: int, flag: int, title: str, *, default: bool = False) -> list[Any]:
+    return [feature_id, flag, True if default else None, title, None]
+
+
+def _raw_group(mode: int, flag: int, title: str, feature_id: int, options: list[Any]) -> list[Any]:
+    return [mode, flag, 1, title, title, None, title, options, feature_id]
+
+
+def _raw_companion_groups(*, include_resolution: bool = False) -> list[list[Any]]:
+    groups = [
+        _raw_group(
+            1,
+            124,
+            "Nguồn",
+            1,
+            [
+                _raw_option(1, 124, "Tìm kiếm"),
+                _raw_option(3, 124, "Gmail"),
+            ],
+        ),
+        _raw_group(
+            14,
+            248,
+            "Tỷ lệ khung hình",
+            19,
+            [
+                _raw_option(61, 248, "1:1"),
+                _raw_option(59, 248, "9:16"),
+                _raw_option(60, 248, "3:4"),
+                _raw_option(62, 248, "4:3"),
+                _raw_option(63, 248, "16:9"),
+            ],
+        ),
+        _raw_group(
+            14,
+            247,
+            "Định dạng",
+            20,
+            [
+                _raw_option(65, 247, "Hình ảnh"),
+                _raw_option(64, 247, "GIF"),
+            ],
+        ),
+        _raw_group(
+            11,
+            185,
+            "Tỷ lệ khung hình",
+            12,
+            [
+                _raw_option(16, 185, "Ngang (16:9)", default=True),
+                _raw_option(17, 185, "Dọc (9:16)"),
+            ],
+        ),
+        _raw_group(
+            11,
+            246,
+            "Định dạng",
+            21,
+            [
+                _raw_option(67, 246, "Video"),
+                _raw_option(66, 246, "GIF"),
+            ],
+        ),
+        _raw_group(
+            21,
+            230,
+            "Thời lượng",
+            16,
+            [
+                _raw_option(42, 230, "Ngắn"),
+                _raw_option(43, 230, "Tiêu chuẩn"),
+            ],
+        ),
+    ]
+    if include_resolution:
+        groups.insert(
+            3,
+            _raw_group(
+                14,
+                248,
+                "Độ phân giải",
+                23,
+                [
+                    _raw_option(80, 248, "1K"),
+                    _raw_option(81, 248, "2K"),
+                ],
+            ),
+        )
+    return groups
 
 
 class TestMediaToolValidation(unittest.TestCase):
@@ -256,6 +365,24 @@ class TestMediaToolValidation(unittest.TestCase):
         assert captured["follow_up"].label == "More"
         assert captured["follow_up"].card_type == 13
         assert captured["follow_up"].message_fields is None
+        assert captured["yield_partial_reasoning"] is True
+
+    def test_generate_content_disables_partial_reasoning_yield(self):
+        client = GeminiClient()
+        client.auto_close = False
+        captured: dict[str, Any] = {}
+
+        async def fake_generate(**kwargs):
+            captured.update(kwargs)
+            yield ModelOutput(
+                metadata=["c_1", "r_1"],
+                candidates=[Candidate(rcid="rc_1", text="ok")],
+            )
+
+        cast(Any, client)._generate = fake_generate
+        output = asyncio.run(client.generate_content("hi"))
+        assert output.text == "ok"
+        assert captured["yield_partial_reasoning"] is False
 
     def test_public_stream_closes_inner_generator_on_early_exit(self):
         client = GeminiClient()
@@ -313,6 +440,432 @@ class TestMediaToolValidation(unittest.TestCase):
             assert names.index("follow_up") > names.index("task_mode")
 
 
+class TestDynamicMediaGating(unittest.TestCase):
+    def test_parse_filters_groups_and_options_by_live_capability_flags(self):
+        free_raw_groups = _raw_companion_groups()
+        free_availability = parse_media_availability(free_raw_groups, [124, 248, 230])
+        free_groups = list(free_availability.groups)
+        assert MediaTool.VIDEO not in free_availability.available_tools
+        assert MediaTool.IMAGE in free_availability.available_tools
+        assert MediaTool.MUSIC in free_availability.available_tools
+        assert MediaTool.CANVAS in free_availability.available_tools
+        assert MediaTool.SEARCH in free_availability.available_tools
+        assert MediaTool.GUIDED_LEARNING in free_availability.available_tools
+        assert [
+            (
+                group.mode,
+                group.feature_id,
+                group.title,
+                group.tool,
+                [option.feature_id for option in group.options],
+            )
+            for group in free_groups
+        ] == [
+            (1, 1, "Nguồn", MediaTool.DEEP_RESEARCH, [1, 3]),
+            (
+                14,
+                19,
+                "Tỷ lệ khung hình",
+                MediaTool.IMAGE,
+                [61, 59, 60, 62, 63],
+            ),
+            (21, 16, "Thời lượng", MediaTool.MUSIC, [42, 43]),
+        ]
+
+        pro_availability = parse_media_availability(
+            _raw_companion_groups(include_resolution=True),
+            [124, 248, 247, 185, 246, 230],
+        )
+        pro_groups = list(pro_availability.groups)
+        assert pro_availability.available_tools == frozenset(MediaTool)
+        assert [
+            (group.mode, group.feature_id, [option.feature_id for option in group.options])
+            for group in pro_groups
+        ] == [
+            (1, 1, [1, 3]),
+            (14, 19, [61, 59, 60, 62, 63]),
+            (14, 20, [65, 64]),
+            (14, 23, [80, 81]),
+            (11, 12, [16, 17]),
+            (11, 21, [67, 66]),
+            (21, 16, [42, 43]),
+        ]
+        assert parse_media_option_groups(free_raw_groups, [124, 248, 230]) == free_groups
+        assert pro_availability.feature_ids_by_mode[14] == frozenset(
+            {61, 59, 60, 62, 63, 65, 64, 80, 81}
+        )
+
+        no_video_groups = [group for group in free_raw_groups if group[0] != 11]
+        no_video_availability = parse_media_availability(no_video_groups, [124, 248, 230])
+        assert MediaTool.VIDEO not in no_video_availability.available_tools
+        assert MediaTool.IMAGE in no_video_availability.available_tools
+        assert parse_media_availability([], [124, 248, 230]).available_tools == frozenset(MediaTool)
+        assert parse_media_availability([["bad"]], [124, 248, 230]).available_tools == frozenset(
+            MediaTool
+        )
+        no_flags_availability = parse_media_availability(free_raw_groups, [])
+        assert MediaTool.VIDEO in no_flags_availability.available_tools
+        assert MediaTool.IMAGE in no_flags_availability.available_tools
+        filtered_video_group = _raw_group(
+            11,
+            185,
+            "Tỷ lệ khung hình",
+            12,
+            [
+                _raw_option(16, 246, "Ngang (16:9)", default=True),
+                _raw_option(17, 246, "Dọc (9:16)"),
+            ],
+        )
+        filtered_video = parse_media_availability([filtered_video_group], [185])
+        assert MediaTool.VIDEO not in filtered_video.available_tools
+        assert filtered_video.groups == ()
+        video_landscape = next(
+            option
+            for group in pro_groups
+            if group.mode == 11
+            for option in group.options
+            if option.feature_id == 16
+        )
+        assert video_landscape.is_default is True
+
+        filtered_option_group = _raw_group(
+            14,
+            248,
+            "Độ phân giải",
+            23,
+            [
+                _raw_option(80, 247, "1K"),
+                _raw_option(81, 248, "2K"),
+            ],
+        )
+        partial = parse_media_option_groups([filtered_option_group], [248])
+        assert [option.feature_id for option in partial[0].options] == [81]
+        dropped = parse_media_option_groups(
+            [_raw_group(14, 247, "Định dạng", 20, [_raw_option(64, 247, "GIF")])],
+            [248],
+        )
+        assert dropped == []
+        empty_group = _raw_group(14, 248, "Empty", 99, [])
+        assert parse_media_option_groups([empty_group], [248]) == []
+        assert parse_media_option_groups(None, [248]) == []
+
+        with _raises(AttributeError):
+            cast(Any, free_groups[0].options).append(free_groups[0].options[0])
+
+    def test_resolve_selection_respects_dynamic_option_groups(self):
+        free_availability = parse_media_availability(_raw_companion_groups(), [124, 248, 230])
+        with _raises_value_error("image_options.resolution"):
+            resolve_media_selection(
+                "image",
+                image_options={"resolution": "1K"},
+                media_availability=free_availability,
+            )
+        with _raises_value_error("image_options.format"):
+            resolve_media_selection(
+                "image",
+                image_options={"format": "gif"},
+                media_availability=free_availability,
+            )
+        with _raises_value_error("`tool`='video'"):
+            resolve_media_selection(
+                "video",
+                media_availability=free_availability,
+            )
+        with _raises_value_error("`tool`='video'"):
+            resolve_media_selection(
+                "video",
+                video_options={"aspect_ratio": "16:9"},
+                media_availability=free_availability,
+            )
+
+        free_image = resolve_media_selection(
+            "image",
+            image_options={"aspect_ratio": "9:16"},
+            media_availability=free_availability,
+        )
+        assert free_image is not None
+        assert free_image.feature_ids == [59]
+        assert resolve_media_selection("image", media_availability=free_availability) is not None
+        free_music = resolve_media_selection(
+            "music",
+            music_options={"duration": MusicDuration.SHORT},
+            media_availability=free_availability,
+        )
+        assert free_music is not None
+        assert free_music.feature_ids == [42]
+
+        pro_availability = parse_media_availability(
+            _raw_companion_groups(include_resolution=True),
+            [124, 248, 247, 185, 246, 230],
+        )
+        pro_image = resolve_media_selection(
+            "image",
+            image_options={
+                "aspect_ratio": "16:9",
+                "format": "gif",
+                "resolution": "2K",
+            },
+            media_availability=pro_availability,
+        )
+        assert pro_image is not None
+        assert pro_image.feature_ids == [63, 64, 81]
+        pro_video_default = resolve_media_selection("video", media_availability=pro_availability)
+        assert pro_video_default is not None
+        assert pro_video_default.feature_ids == [16]
+        pro_video_options = resolve_media_selection(
+            "video",
+            video_options={"aspect_ratio": "9:16", "format": "gif"},
+            media_availability=pro_availability,
+        )
+        assert pro_video_options is not None
+        assert pro_video_options.feature_ids == [17, 66]
+
+        portrait_default_groups = _raw_companion_groups(include_resolution=True)
+        for group in portrait_default_groups:
+            if group[0] == 11 and group[1] == 185:
+                group[7][0][2] = None
+                group[7][1][2] = True
+        portrait_availability = parse_media_availability(
+            portrait_default_groups,
+            [124, 248, 247, 185, 246, 230],
+        )
+        portrait_default = resolve_media_selection(
+            "video", media_availability=portrait_availability
+        )
+        assert portrait_default is not None
+        assert portrait_default.feature_ids == [17]
+        assert portrait_default.option_fields[1] == {4: 2}
+
+    def test_client_parses_and_enforces_live_media_gating(self):
+        async def run_test():
+            payload: list[Any] = [None] * 25
+            payload[14] = 1000
+            payload[15] = []
+            payload[16] = [38]
+            payload[17] = [124, 248, 230]
+            payload[19] = _raw_companion_groups()
+            response = SimpleNamespace(
+                text=json.dumps([["wrb.fr", GRPC.GET_USER_STATUS, json.dumps(payload)]])
+            )
+            client = GeminiClient()
+            with patch.object(
+                GeminiClient,
+                "_batch_execute",
+                AsyncMock(return_value=response),
+            ):
+                await client._fetch_user_status()
+
+            assert [group.feature_id for group in client.media_option_groups] == [
+                1,
+                19,
+                16,
+            ]
+            assert MediaTool.VIDEO not in client.available_media_tools
+            assert MediaTool.IMAGE in client.available_media_tools
+            with _raises_value_error("image_options.resolution"):
+                await client.generate_content(
+                    "hi",
+                    tool="image",
+                    image_options={"resolution": ImageResolution.ONE_K},
+                )
+            with _raises_value_error("image_options.format"):
+                async for _ in client.generate_content_stream(
+                    "hi",
+                    tool="image",
+                    image_options={"format": ImageFormat.GIF},
+                ):
+                    pass
+            with _raises_value_error("`tool`='video'"):
+                await client.generate_content("hi", tool="video")
+
+            empty_payload: list[Any] = [None] * 25
+            empty_payload[14] = 1000
+            empty_payload[15] = []
+            empty_payload[16] = [38]
+            empty_payload[17] = [124, 248, 230]
+            empty_payload[19] = []
+            empty_response = SimpleNamespace(
+                text=json.dumps([["wrb.fr", GRPC.GET_USER_STATUS, json.dumps(empty_payload)]])
+            )
+            empty_client = GeminiClient()
+            with patch.object(
+                GeminiClient,
+                "_batch_execute",
+                AsyncMock(return_value=empty_response),
+            ):
+                await empty_client._fetch_user_status()
+            assert empty_client.media_option_groups == []
+            assert empty_client.available_media_tools == list(MediaTool)
+
+        asyncio.run(run_test())
+
+    def test_auto_init_validates_before_uploads_or_generation(self):
+        free_model = AvailableModel(
+            model_id="cf41b0e0dd7d53e5",
+            model_name="gemini-auto",
+            display_name="Tự động",
+            description="",
+            capacity=1,
+            model_number=6,
+        )
+        pro_model = AvailableModel(
+            model_id="56fdd199312815e2",
+            model_name="gemini-hydrogen",
+            display_name="Helium",
+            description="",
+            capacity=2,
+            model_number=1,
+        )
+
+        async def fake_init(client):
+            client._media_availability = parse_media_availability(
+                _raw_companion_groups(), [124, 248, 230]
+            )
+            client._model_registry = {free_model.model_id: free_model}
+            client._running = True
+
+        async def run_test():
+            client = GeminiClient()
+            upload = AsyncMock()
+            init_mock = AsyncMock(side_effect=fake_init)
+            with (
+                patch("gemini_webapi.utils.decorators._init_client", init_mock),
+                patch("gemini_webapi.client.upload_file", upload),
+                _raises_value_error("not available for this account"),
+            ):
+                await client.generate_content("hi", model=pro_model, files=[b"data"])
+            init_mock.assert_awaited_once()
+            upload.assert_not_awaited()
+
+            video_client = GeminiClient()
+            video_init = AsyncMock(side_effect=fake_init)
+            with (
+                patch("gemini_webapi.utils.decorators._init_client", video_init),
+                _raises_value_error("`tool`='video'"),
+            ):
+                await video_client.generate_content("hi", tool="video")
+            video_init.assert_awaited_once()
+
+        asyncio.run(run_test())
+
+    def test_auto_init_before_file_upload_without_model_or_media(self):
+        async def run_test():
+            async def fake_generate(self, *args, **kwargs):
+                yield ModelOutput(
+                    metadata=["c_new", "r_new"],
+                    candidates=[Candidate(rcid="rc_new", text="ok")],
+                )
+
+            for stream in (False, True):
+                client = GeminiClient()
+                session = SimpleNamespace()
+                upload = AsyncMock(return_value="https://upload.test/file")
+
+                async def fake_init(current, session=session):
+                    current.client = session
+                    current._running = True
+
+                init_mock = AsyncMock(side_effect=fake_init)
+                with (
+                    patch("gemini_webapi.utils.decorators._init_client", init_mock),
+                    patch("gemini_webapi.client.upload_file", upload),
+                    patch.object(GeminiClient, "_generate", fake_generate),
+                ):
+                    if stream:
+                        async for _chunk in client.generate_content_stream("hi", files=[b"data"]):
+                            pass
+                    else:
+                        await client.generate_content("hi", files=[b"data"])
+
+                init_mock.assert_awaited_once()
+                upload.assert_awaited_once()
+                assert upload.await_args is not None
+                assert upload.await_args.kwargs["client"] is session
+
+        asyncio.run(run_test())
+
+    def test_fetch_user_status_clears_stale_dynamic_state(self):
+        async def run_test():
+            client = GeminiClient()
+            client._media_availability = parse_media_availability(
+                _raw_companion_groups(include_resolution=True),
+                [124, 248, 247, 185, 246, 230],
+            )
+            client._model_registry["stale"] = AvailableModel(
+                model_id="stale",
+                model_name="gemini-stale",
+                display_name="Stale",
+                description="",
+                capacity=2,
+            )
+            payload: list[Any] = [None] * 25
+            payload[14] = 1000
+            payload[15] = []
+            payload[16] = [38]
+            payload[17] = [124, 248, 230]
+            payload[19] = []
+            response = SimpleNamespace(
+                text=json.dumps([["wrb.fr", GRPC.GET_USER_STATUS, json.dumps(payload)]])
+            )
+            with patch.object(
+                GeminiClient,
+                "_batch_execute",
+                AsyncMock(return_value=response),
+            ):
+                await client._fetch_user_status()
+            assert client._media_availability is None
+            assert client._model_registry == {}
+            assert client.available_media_tools == list(MediaTool)
+
+            client._media_availability = parse_media_availability(
+                _raw_companion_groups(include_resolution=True),
+                [124, 248, 247, 185, 246, 230],
+            )
+            client._model_registry["stale"] = AvailableModel(
+                model_id="stale",
+                model_name="gemini-stale",
+                display_name="Stale",
+                description="",
+                capacity=2,
+            )
+            await client.close()
+            assert client._media_availability is None
+            assert client._model_registry == {}
+            assert client.available_media_tools == list(MediaTool)
+
+        asyncio.run(run_test())
+
+    def test_models_follow_account_registry_and_reject_unavailable_models(self):
+        free_model = AvailableModel(
+            model_id="cf41b0e0dd7d53e5",
+            model_name="gemini-auto",
+            display_name="Tự động",
+            description="",
+            capacity=1,
+            model_number=6,
+        )
+        pro_model = AvailableModel(
+            model_id="56fdd199312815e2",
+            model_name="gemini-hydrogen",
+            display_name="Helium",
+            description="",
+            capacity=2,
+            model_number=1,
+        )
+        client = GeminiClient()
+        client._model_registry = {free_model.model_id: free_model}
+        client._running = True
+        assert client._resolve_model_for_request(free_model) is free_model
+        with _raises_value_error("not available for this account"):
+            client._resolve_model_for_request(pro_model)
+        with _raises_value_error("Unknown model name"):
+            client.resolve_model("gemini-hydrogen")
+        with _raises_value_error("not available for this account"):
+            asyncio.run(client.generate_content("hi", model=pro_model))
+        with _raises_value_error("Unknown model name"):
+            asyncio.run(client.generate_content("hi", model="gemini-hydrogen"))
+
+
 class TestMediaToolPayload(unittest.TestCase):
     def test_image_value_and_default_payloads(self):
         _, conv, app_flags = _conversation(
@@ -348,10 +901,51 @@ class TestMediaToolPayload(unittest.TestCase):
             image_options={"format": ImageFormat.IMAGE},
         )
         meta = parse_message(conv[1])
-        t4d = get_path(meta, [10, 7, 2])
-        assert t4d == {3: 2}
+        image_option_fields = get_path(meta, [10, 7, 2])
+        assert image_option_fields == {3: 2}
         f56 = parse_message(conv[56])
         assert f56[1] == bytes([65])
+
+    def test_image_resolution_fields_match_live_capture(self):
+        for resolution, field_value, feature_id in (
+            (ImageResolution.ONE_K, b"1K", 80),
+            (ImageResolution.TWO_K, b"2K", 81),
+        ):
+            _, conv, _ = _conversation(
+                "A cup",
+                tool="image",
+                image_options={"resolution": resolution},
+            )
+            meta = parse_message(conv[1])
+            options = get_path(meta, [10, 7])
+            assert parse_message(options[2]) == {5: field_value}
+            assert options[11] == 3
+            f56 = parse_message(conv[56])
+            assert f56[1] == bytes([feature_id])
+
+        _, combined, _ = _conversation(
+            "A cup",
+            tool="image",
+            image_options={
+                "aspect_ratio": "16:9",
+                "format": "gif",
+                "resolution": "2K",
+            },
+        )
+        meta = parse_message(combined[1])
+        options = get_path(meta, [10, 7])
+        assert parse_message(options[2]) == {2: b"16:9", 3: 1, 5: b"2K"}
+        f56 = parse_message(combined[56])
+        assert f56[1] == bytes([63, 64, 81])
+
+        _, default_conv, _ = _conversation("A cup", tool="image")
+        default_meta = parse_message(default_conv[1])
+        default_options = get_path(default_meta, [10, 7])
+        assert set(default_options) == {11}
+        assert default_conv[56] == b""
+
+        with _raises(ValidationError):
+            ImageOptions(resolution=cast(Any, ["1K", "2K"]))
 
     def test_video_default_and_explicit_options(self):
         _, default_conv, app_flags = _conversation("Clip", tool="video")
@@ -359,8 +953,8 @@ class TestMediaToolPayload(unittest.TestCase):
         assert app_flags[3] == b"\x04"
         meta = parse_message(default_conv[1])
         options = get_path(meta, [10, 7])
-        h6d = parse_message(options[1])
-        assert h6d == {4: 1}
+        video_option_fields = parse_message(options[1])
+        assert video_option_fields == {4: 1}
         assert options[11] == 3
         assert default_conv[55] == b""
         f56 = parse_message(default_conv[56])
@@ -372,8 +966,8 @@ class TestMediaToolPayload(unittest.TestCase):
             video_options={"aspect_ratio": "9:16", "format": VideoFormat.GIF},
         )
         meta = parse_message(conv[1])
-        h6d = get_path(meta, [10, 7, 1])
-        assert h6d == {4: 2, 5: 1}
+        video_option_fields = get_path(meta, [10, 7, 1])
+        assert video_option_fields == {4: 2, 5: 1}
         f56 = parse_message(conv[56])
         assert f56[1] == bytes([17, 66])
 
@@ -398,8 +992,8 @@ class TestMediaToolPayload(unittest.TestCase):
             },
         )
         meta = parse_message(conv[1])
-        xie = get_path(meta, [10, 7, 3])
-        assert xie == {1: 4, 2: 1}
+        music_option_fields = get_path(meta, [10, 7, 3])
+        assert music_option_fields == {1: 4, 2: 1}
         f56 = parse_message(conv[56])
         assert f56[1] == bytes([42, 26, 44])
 
@@ -413,8 +1007,8 @@ class TestMediaToolPayload(unittest.TestCase):
             },
         )
         meta = parse_message(conv[1])
-        xie = get_path(meta, [10, 7, 3])
-        assert xie == {1: 5, 2: 2, 3: 13}
+        music_option_fields = get_path(meta, [10, 7, 3])
+        assert music_option_fields == {1: 5, 2: 2, 3: 13}
         f56 = parse_message(conv[56])
         assert f56[1] == bytes([43, 27, 40])
 
@@ -981,6 +1575,72 @@ class TestMediaOutputs(unittest.TestCase):
             candidates=[Candidate(rcid="rc_1", text="Answer", follow_ups=[suggestion])],
         )
         assert output.follow_ups == [suggestion]
+
+    def test_read_chat_enriches_generated_image_with_string_id_metadata(self):
+        from gemini_webapi.components.chat_mixin import _enrich_generated_images
+        from gemini_webapi.types import GeneratedImage
+
+        metadata_node = [
+            None,
+            "\n<http://googleusercontent.com/image_generation_content/0_1171",
+            None,
+            [24, "A solid purple triangle"],
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ]
+        conv_turn = [None, None, None, [None] * 12 + [[metadata_node]]]
+        image = GeneratedImage(
+            url="https://img.test/1",
+            image_id="http://googleusercontent.com/image_generation_content/0_1171",
+        )
+        _enrich_generated_images([image], conv_turn)
+        assert image.alt == "A solid purple triangle"
+        assert image.raw_generation_data == metadata_node
+
+    def test_generate_content_preserves_thoughts_and_thought_only_stream_chunks(self):
+        from unittest.mock import patch
+
+        client = GeminiClient()
+        client.auto_close = False
+        output = None
+
+        async def fake_generate(**kwargs):
+            yield ModelOutput(
+                metadata=["c_1", "r_1"],
+                candidates=[Candidate(rcid="rc_1", text="", thoughts="step one")],
+            )
+            yield ModelOutput(
+                metadata=["c_1", "r_1"],
+                candidates=[Candidate(rcid="rc_1", text="final answer")],
+            )
+
+        with patch.object(cast(Any, client), "_generate", fake_generate):
+            output = asyncio.run(client.generate_content("hi"))
+        assert output is not None
+        assert output.text == "final answer"
+        assert output.thoughts == "step one"
+
+        chunks = []
+
+        async def fake_generate_stream(**kwargs):
+            streamed = ModelOutput(
+                metadata=["c_1", "r_1"],
+                candidates=[Candidate(rcid="rc_1", text="", thoughts="step one")],
+            )
+            chunks.append(streamed)
+            yield streamed
+
+        async def collect_stream():
+            return [chunk async for chunk in client.generate_content_stream("hi")]
+
+        with patch.object(cast(Any, client), "_generate", fake_generate_stream):
+            result = asyncio.run(collect_stream())
+        assert result
+        assert result[0].thoughts == "step one"
 
 
 if __name__ == "__main__":

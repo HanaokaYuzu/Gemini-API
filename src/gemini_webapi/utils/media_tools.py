@@ -1,11 +1,7 @@
-"""Wire mappings for Gemini web media/tool options.
+"""Mappings for Gemini web media/tool options and follow-up suggestions.
 
-* feature mode numbers go to conversation field 50;
-* image/video/music/guided-learning tool flags go to app-info and mode flags field 3;
-* selected companion features are sent as raw feature ids in conversation
-  field 56;
-* normalized option messages are nested under conversation[1][10][7];
-* guided-learning follow-up suggestions go to conversation fields 85 and 61.
+Wire values are grouped here so request construction stays independent from
+response parsing.
 """
 
 from __future__ import annotations
@@ -13,7 +9,7 @@ from __future__ import annotations
 import html
 import re
 from bisect import bisect_right
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -24,6 +20,9 @@ from gemini_webapi.types.media import (
     ImageAspectRatio,
     ImageFormat,
     ImageOptions,
+    ImageResolution,
+    MediaOption,
+    MediaOptionGroup,
     MediaTool,
     MusicDuration,
     MusicGenre,
@@ -45,8 +44,18 @@ _TOOL_MODE: dict[MediaTool, int] = {
     MediaTool.MUSIC: 21,
     MediaTool.GUIDED_LEARNING: 24,
 }
+_TOOL_BY_MODE: dict[int, MediaTool] = {mode: tool for tool, mode in _TOOL_MODE.items()}
+_GROUPED_TOOL_MODES = frozenset(
+    _TOOL_MODE[tool]
+    for tool in (
+        MediaTool.DEEP_RESEARCH,
+        MediaTool.IMAGE,
+        MediaTool.VIDEO,
+        MediaTool.MUSIC,
+    )
+)
 
-# App-info / mode flag values for the media tools.
+# Tool flag values for request metadata.
 _TOOL_FLAG: dict[MediaTool, int] = {
     MediaTool.DEEP_RESEARCH: 1,
     MediaTool.CANVAS: 2,
@@ -56,7 +65,7 @@ _TOOL_FLAG: dict[MediaTool, int] = {
     MediaTool.GUIDED_LEARNING: 6,
 }
 
-# Follow-up card types for conversation field 61.
+# Follow-up card types.
 _FOLLOW_UP_CARD_TYPE: dict[str, int] = {
     "elicitation": 12,
     "follow_up": 13,
@@ -83,6 +92,10 @@ _IMAGE_FORMAT_FEATURE: dict[ImageFormat, int] = {
 _IMAGE_FORMAT_FIELD: dict[ImageFormat, int] = {
     ImageFormat.GIF: 1,
     ImageFormat.IMAGE: 2,
+}
+_IMAGE_RESOLUTION_FEATURE: dict[ImageResolution, int] = {
+    ImageResolution.ONE_K: 80,
+    ImageResolution.TWO_K: 81,
 }
 
 _VIDEO_ASPECT_FEATURE: dict[VideoAspectRatio, int] = {
@@ -139,7 +152,7 @@ _MUSIC_GENRE_FEATURE: dict[MusicGenre, int] = {
     MusicGenre.CINEMATIC: 36,
     MusicGenre.AMBIENT: 68,
 }
-# Legacy genre ids normalized in field 3.
+# Legacy genre ids normalized for requests.
 _MUSIC_GENRE_FIELD3: dict[MusicGenre, int] = {
     MusicGenre.KPOP: 13,
     MusicGenre.CINEMATIC: 9,
@@ -148,7 +161,7 @@ _MUSIC_GENRE_FIELD3: dict[MusicGenre, int] = {
 
 @dataclass(slots=True)
 class ResolvedMediaSelection:
-    """A validated single tool selection plus its wire fields."""
+    """A validated single tool selection plus its request metadata."""
 
     tool: MediaTool
     options: ImageOptions | VideoOptions | MusicOptions | None = None
@@ -163,9 +176,18 @@ class ResolvedMediaSelection:
         return bytes(self.feature_ids)
 
 
+@dataclass(frozen=True, slots=True)
+class MediaAvailability:
+    """Resolved live account gating for companion tools and options."""
+
+    groups: tuple[MediaOptionGroup, ...] = ()
+    available_tools: frozenset[MediaTool] = frozenset()
+    feature_ids_by_mode: Mapping[int, frozenset[int]] = field(default_factory=dict)
+
+
 @dataclass(slots=True)
 class ResolvedFollowUp:
-    """A validated follow-up suggestion plus its wire fields."""
+    """A validated follow-up suggestion plus its request metadata."""
 
     label: str
     query: str
@@ -178,7 +200,7 @@ class ResolvedFollowUp:
 def resolve_follow_up(
     follow_up: FollowUpSuggestion | Mapping[str, Any] | None,
 ) -> ResolvedFollowUp | None:
-    """Validate a follow-up suggestion and build its conversation fields."""
+    """Validate a follow-up suggestion and build its request metadata."""
     if follow_up is None:
         return None
     if isinstance(follow_up, FollowUpSuggestion):
@@ -945,6 +967,158 @@ def strip_follow_up_tags(text: str) -> str:
     return parse_follow_ups(text)[0]
 
 
+def _parse_raw_int(value: Any) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def parse_media_availability(
+    raw_groups: Sequence[Any] | None,
+    capability_flags: Sequence[int] | None,
+) -> MediaAvailability:
+    """Parse GetUserStatus companion groups and apply live account gating.
+
+    Option groups and options whose required capability flags are unavailable
+    are omitted.  Tool modes that use companion option groups are available
+    only when at least one usable group survives; tools without server option
+    groups remain available.
+    """
+    groups: list[MediaOptionGroup] = []
+    if not isinstance(raw_groups, Sequence) or isinstance(raw_groups, (str, bytes, bytearray)):
+        return MediaAvailability(available_tools=frozenset(MediaTool))
+    if not raw_groups:
+        return MediaAvailability(available_tools=frozenset(MediaTool))
+    raw_flags = (
+        capability_flags
+        if isinstance(capability_flags, Sequence)
+        and not isinstance(capability_flags, (str, bytes, bytearray))
+        else ()
+    )
+    flags = {flag for flag in raw_flags if isinstance(flag, int) and not isinstance(flag, bool)}
+    enforce_flags = bool(flags)
+    saw_valid_group = False
+    for raw_group in raw_groups:
+        if not isinstance(raw_group, Sequence) or isinstance(raw_group, (str, bytes, bytearray)):
+            continue
+        if len(raw_group) < 4:
+            continue
+        mode = _parse_raw_int(raw_group[0])
+        if mode is None:
+            continue
+        saw_valid_group = True
+        title = raw_group[3] if isinstance(raw_group[3], str) else ""
+        raw_options = raw_group[7] if len(raw_group) > 7 and isinstance(raw_group[7], list) else []
+        required_flag = _parse_raw_int(raw_group[1]) or 0
+        if enforce_flags and required_flag and required_flag not in flags:
+            continue
+        options: list[MediaOption] = []
+        for raw_option in raw_options:
+            if not isinstance(raw_option, Sequence) or isinstance(
+                raw_option, (str, bytes, bytearray)
+            ):
+                continue
+            if len(raw_option) < 4:
+                continue
+            feature_id = _parse_raw_int(raw_option[0])
+            if feature_id is None:
+                continue
+            option_flag = _parse_raw_int(raw_option[1]) or 0
+            if enforce_flags and option_flag and option_flag not in flags:
+                continue
+            option_title = raw_option[3] if isinstance(raw_option[3], str) else ""
+            subtitle = (
+                raw_option[4]
+                if len(raw_option) > 4 and isinstance(raw_option[4], str) and raw_option[4]
+                else None
+            )
+            options.append(
+                MediaOption(
+                    feature_id=feature_id,
+                    title=option_title,
+                    is_default=raw_option[2] is True,
+                    subtitle=subtitle,
+                )
+            )
+        if not options:
+            continue
+        group_feature_id = _parse_raw_int(raw_group[8]) if len(raw_group) > 8 else None
+        groups.append(
+            MediaOptionGroup(
+                feature_id=group_feature_id or 0,
+                title=title,
+                mode=mode,
+                tool=_TOOL_BY_MODE.get(mode),
+                options=tuple(options),
+            )
+        )
+
+    if not saw_valid_group:
+        return MediaAvailability(available_tools=frozenset(MediaTool))
+    resolved_modes = {group.mode for group in groups if group.options}
+    available_tools = frozenset(
+        tool
+        for tool, mode in _TOOL_MODE.items()
+        if mode not in _GROUPED_TOOL_MODES or mode in resolved_modes
+    )
+    feature_ids_by_mode: dict[int, set[int]] = {}
+    for group in groups:
+        if group.options:
+            feature_ids_by_mode.setdefault(group.mode, set()).update(
+                option.feature_id for option in group.options
+            )
+    return MediaAvailability(
+        groups=tuple(groups),
+        available_tools=available_tools,
+        feature_ids_by_mode={
+            mode: frozenset(feature_ids) for mode, feature_ids in feature_ids_by_mode.items()
+        },
+    )
+
+
+def parse_media_option_groups(
+    raw_groups: Sequence[Any] | None,
+    capability_flags: Sequence[int] | None,
+) -> list[MediaOptionGroup]:
+    """Parse GetUserStatus companion groups with live capability gating."""
+    return list(parse_media_availability(raw_groups, capability_flags).groups)
+
+
+def _validate_available_feature(
+    feature_id: int,
+    field_name: str,
+    value: Any,
+    allowed_feature_ids: Collection[int] | None,
+) -> None:
+    if allowed_feature_ids is not None and feature_id not in allowed_feature_ids:
+        raise ValueError(
+            f"`{field_name}`={str(value)!r} is not available for this account's "
+            "live Gemini web configuration."
+        )
+
+
+def _default_video_aspect(
+    groups: Sequence[MediaOptionGroup] | None,
+) -> VideoAspectRatio | None:
+    """Resolve the live default video aspect option when option groups are known."""
+    if groups is None:
+        return VideoAspectRatio.LANDSCAPE
+    video_mode = _TOOL_MODE[MediaTool.VIDEO]
+    known_features = set(_VIDEO_ASPECT_FEATURE.values())
+    for group in groups:
+        if group.mode != video_mode:
+            continue
+        aspect_options = [option for option in group.options if option.feature_id in known_features]
+        if not aspect_options:
+            continue
+        selected_option = next(
+            (option for option in aspect_options if option.is_default),
+            aspect_options[0],
+        )
+        for aspect, feature_id in _VIDEO_ASPECT_FEATURE.items():
+            if feature_id == selected_option.feature_id:
+                return aspect
+    return None
+
+
 def _coerce_options(value: Any, cls: type[Any], name: str) -> Any:
     if value is None:
         return None
@@ -967,8 +1141,10 @@ def resolve_media_selection(
     image_options: ImageOptions | Mapping[str, Any] | None = None,
     video_options: VideoOptions | Mapping[str, Any] | None = None,
     music_options: MusicOptions | Mapping[str, Any] | None = None,
+    media_availability: MediaAvailability | None = None,
+    available_option_groups: Sequence[MediaOptionGroup] | None = None,
 ) -> ResolvedMediaSelection | None:
-    """Validate mutually exclusive tools/options and build wire fields."""
+    """Validate mutually exclusive tools/options and build request metadata."""
     selected = resolve_media_tool(tool)
 
     image_opts = _coerce_options(image_options, ImageOptions, "image_options")
@@ -998,6 +1174,34 @@ def resolve_media_selection(
     if selected != MediaTool.MUSIC and music_opts is not None:
         raise ValueError("`music_options` can only be used with tool='music'")
 
+    allowed_feature_ids: Collection[int] | None = None
+    dynamic_groups: Sequence[MediaOptionGroup] | None = None
+    if media_availability is not None:
+        if selected not in media_availability.available_tools:
+            raise ValueError(
+                f"`tool`={selected.value!r} is not available for this account's "
+                "live Gemini web configuration."
+            )
+        allowed_feature_ids = media_availability.feature_ids_by_mode.get(
+            _TOOL_MODE[selected], frozenset()
+        )
+        dynamic_groups = media_availability.groups
+    elif available_option_groups is not None:
+        selected_mode = _TOOL_MODE[selected]
+        dynamic_groups = available_option_groups
+        selected_group_options = [
+            option
+            for group in available_option_groups
+            if group.mode == selected_mode
+            for option in group.options
+        ]
+        if selected_mode in _GROUPED_TOOL_MODES and not selected_group_options:
+            raise ValueError(
+                f"`tool`={selected.value!r} is not available for this account's "
+                "live Gemini web configuration."
+            )
+        allowed_feature_ids = {option.feature_id for option in selected_group_options}
+
     selection = ResolvedMediaSelection(
         tool=selected,
         mode=_TOOL_MODE[selected],
@@ -1007,50 +1211,118 @@ def resolve_media_selection(
     if selected == MediaTool.IMAGE:
         opts = image_opts or ImageOptions()
         selection.options = opts
-        t4d: dict[int, Any] = {}
+        image_option_fields: dict[int, Any] = {}
         if opts.aspect_ratio is not None:
-            t4d[2] = str(opts.aspect_ratio)
-            selection.feature_ids.append(_IMAGE_ASPECT_FEATURE[opts.aspect_ratio])
+            feature_id = _IMAGE_ASPECT_FEATURE[opts.aspect_ratio]
+            _validate_available_feature(
+                feature_id,
+                "image_options.aspect_ratio",
+                opts.aspect_ratio,
+                allowed_feature_ids,
+            )
+            image_option_fields[2] = str(opts.aspect_ratio)
+            selection.feature_ids.append(feature_id)
         if opts.format is not None:
-            t4d[3] = _IMAGE_FORMAT_FIELD[opts.format]
-            selection.feature_ids.append(_IMAGE_FORMAT_FEATURE[opts.format])
-        if t4d:
-            selection.option_fields[2] = t4d
-        selection.prompt_in_meta = bool(t4d)
+            feature_id = _IMAGE_FORMAT_FEATURE[opts.format]
+            _validate_available_feature(
+                feature_id,
+                "image_options.format",
+                opts.format,
+                allowed_feature_ids,
+            )
+            image_option_fields[3] = _IMAGE_FORMAT_FIELD[opts.format]
+            selection.feature_ids.append(feature_id)
+        if opts.resolution is not None:
+            feature_id = _IMAGE_RESOLUTION_FEATURE[opts.resolution]
+            _validate_available_feature(
+                feature_id,
+                "image_options.resolution",
+                opts.resolution,
+                allowed_feature_ids,
+            )
+            image_option_fields[5] = str(opts.resolution)
+            selection.feature_ids.append(feature_id)
+        if image_option_fields:
+            selection.option_fields[2] = image_option_fields
+        selection.prompt_in_meta = bool(image_option_fields)
 
     elif selected == MediaTool.VIDEO:
         opts = video_opts or VideoOptions()
         selection.options = opts
-        aspect = opts.aspect_ratio or VideoAspectRatio.LANDSCAPE
-        h6d: dict[int, Any] = {4: _VIDEO_ASPECT_FIELD[aspect]}
-        selection.feature_ids.append(_VIDEO_ASPECT_FEATURE[aspect])
+        video_option_fields: dict[int, Any] = {}
+        if opts.aspect_ratio is not None:
+            explicit_aspect = opts.aspect_ratio
+            aspect_feature = _VIDEO_ASPECT_FEATURE[explicit_aspect]
+            _validate_available_feature(
+                aspect_feature,
+                "video_options.aspect_ratio",
+                explicit_aspect,
+                allowed_feature_ids,
+            )
+            video_option_fields[4] = _VIDEO_ASPECT_FIELD[explicit_aspect]
+            selection.feature_ids.append(aspect_feature)
+        else:
+            default_aspect = _default_video_aspect(dynamic_groups)
+            if default_aspect is not None:
+                aspect_feature = _VIDEO_ASPECT_FEATURE[default_aspect]
+                video_option_fields[4] = _VIDEO_ASPECT_FIELD[default_aspect]
+                selection.feature_ids.append(aspect_feature)
         if opts.format is not None:
-            h6d[5] = _VIDEO_FORMAT_FIELD[opts.format]
-            selection.feature_ids.append(_VIDEO_FORMAT_FEATURE[opts.format])
-        selection.option_fields[1] = h6d
+            feature_id = _VIDEO_FORMAT_FEATURE[opts.format]
+            _validate_available_feature(
+                feature_id,
+                "video_options.format",
+                opts.format,
+                allowed_feature_ids,
+            )
+            video_option_fields[5] = _VIDEO_FORMAT_FIELD[opts.format]
+            selection.feature_ids.append(feature_id)
+        if video_option_fields:
+            selection.option_fields[1] = video_option_fields
 
     elif selected == MediaTool.MUSIC:
         opts = music_opts or MusicOptions()
         selection.options = opts
-        xie: dict[int, Any] = {}
+        music_option_fields: dict[int, Any] = {}
         if opts.duration is not None:
-            xie[1] = _MUSIC_DURATION_FIELD[opts.duration]
-            selection.feature_ids.append(_MUSIC_DURATION_FEATURE[opts.duration])
+            feature_id = _MUSIC_DURATION_FEATURE[opts.duration]
+            _validate_available_feature(
+                feature_id,
+                "music_options.duration",
+                opts.duration,
+                allowed_feature_ids,
+            )
+            music_option_fields[1] = _MUSIC_DURATION_FIELD[opts.duration]
+            selection.feature_ids.append(feature_id)
         if opts.vocals is not None:
-            xie[2] = _MUSIC_VOCAL_FIELD[opts.vocals]
-            selection.feature_ids.append(_MUSIC_VOCAL_FEATURE[opts.vocals])
+            feature_id = _MUSIC_VOCAL_FEATURE[opts.vocals]
+            _validate_available_feature(
+                feature_id,
+                "music_options.vocals",
+                opts.vocals,
+                allowed_feature_ids,
+            )
+            music_option_fields[2] = _MUSIC_VOCAL_FIELD[opts.vocals]
+            selection.feature_ids.append(feature_id)
         if opts.genre is not None:
-            selection.feature_ids.append(_MUSIC_GENRE_FEATURE[opts.genre])
+            feature_id = _MUSIC_GENRE_FEATURE[opts.genre]
+            _validate_available_feature(
+                feature_id,
+                "music_options.genre",
+                opts.genre,
+                allowed_feature_ids,
+            )
+            selection.feature_ids.append(feature_id)
             if field3 := _MUSIC_GENRE_FIELD3.get(opts.genre):
-                xie[3] = field3
-        if xie:
-            selection.option_fields[3] = xie
+                music_option_fields[3] = field3
+        if music_option_fields:
+            selection.option_fields[3] = music_option_fields
 
     return selection
 
 
 def extract_canvas_artifacts(candidate_data: Any) -> list[CanvasArtifact]:
-    """Extract Canvas file artifacts from candidate rich-content field 57."""
+    """Extract Canvas file artifacts from candidate rich-content metadata."""
     raw = get_rich_content_field(candidate_data, Field.RESEARCH_PLAN_ALT)
     if not isinstance(raw, list) or not raw:
         return []

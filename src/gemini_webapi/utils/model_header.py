@@ -1,10 +1,8 @@
 """Build the model-selection headers used by Gemini's web frontend.
 
-The web app sends two representations of the same selector:
-
-* ``x-goog-ext-525001261-jspb`` - a sparse JSON/JSPB array for ``batchexecute``.
-* ``x-goog-ext-525001261-bin`` - the protobuf equivalent used by the
-  ``processSession`` WebChannel.
+The web app sends two representations of the same selector: a sparse
+structured JSON array for ``batchexecute`` and its protobuf equivalent for
+the ``processSession`` transport.
 
 Keep the two builders together so a protocol change is applied once.
 """
@@ -38,14 +36,14 @@ DEFAULT_SLUG_INDEX = 24
 DEFAULT_TRAILING_FLAGS = [1, None, None, None, 1]
 DEFAULT_MODEL_NUMBER = 6
 
-# The model header carries a running active-time snapshot in field 20.1 and
-# resets it after every build. A headless client has no page visibility/input
-# tracker, so approximate active duration with monotonic time between builds.
+# The model header carries a running active-time snapshot and resets it after
+# every build. A headless client has no page visibility/input tracker, so
+# approximate active duration with monotonic time between builds.
 _last_time_usage_snapshot = time.monotonic()
 
 
 def _duration_message(milliseconds: float) -> dict[int, int]:
-    """Encode a protobuf ``Duration`` message (field 20.1) from milliseconds."""
+    """Encode a duration message from milliseconds."""
     seconds = int(milliseconds // 1000)
     nanos = int((milliseconds - seconds * 1000) * 1_000_000)
     return {1: seconds, 2: nanos}
@@ -92,7 +90,7 @@ def _b64(data: bytes) -> str:
 
 
 def build_model_header_json(ctx: ModelHeaderContext, *, include_model: bool = True) -> str:
-    """Return the sparse JSON array used by ``x-goog-ext-525001261-jspb``."""
+    """Return the sparse structured JSON array for model-selection headers."""
     # 29 slots cover header index 28, the highest index used.
     header: list[object] = [None] * 29
     header[0] = 1
@@ -120,7 +118,7 @@ def _capability_bytes(capability_ids: list[int]) -> bytes:
 
 
 def build_model_header_bin(ctx: ModelHeaderContext) -> str:
-    """Return the base64 protobuf used by ``x-goog-ext-525001261-bin``."""
+    """Return the encoded protobuf representation for model-selection headers."""
     now_ms = time.time_ns() // 1_000_000
     message: dict[int, object] = {
         1: 1,
@@ -144,7 +142,7 @@ def build_model_header_bin(ctx: ModelHeaderContext) -> str:
         28: ctx.timezone,
         29: {1: 1, 5: 1},
     }
-    # Capacity is a oneof between proto fields 12 (tier) and 13 (promo).
+    # Capacity encoding chooses one of two mutually exclusive locations.
     message[13 if ctx.capacity_field == 13 else 12] = ctx.capacity
     if ctx.thinking or ctx.thinking_level != 1:
         message[16] = ctx.thinking_level
@@ -179,8 +177,8 @@ def build_model_headers(
     """Build every model-selection header for one request.
 
     ``session_uuid`` overrides ``ctx.session_uuid`` for callers that generate a
-    fresh id per request. ``include_model`` omits model-specific fields for
-    requests sent before the model list is initialized. The returned dictionary
+    fresh id per request. ``include_model`` omits model-specific header entries
+    for requests sent before the model list is initialized. The returned dictionary
     is safe to merge into a ``curl_cffi`` header mapping.
     """
     if session_uuid:

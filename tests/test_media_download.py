@@ -8,7 +8,259 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from curl_cffi.requests import AsyncSession
 from curl_cffi.requests.exceptions import HTTPError
 
+from gemini_webapi.types.image import GeneratedImage
 from gemini_webapi.types.video import GeneratedVideo
+
+
+class _FakeResponse:
+    def __init__(self, status_code=200, content_type="text/plain", text="", content=b""):
+        self.status_code = status_code
+        self.headers = {"content-type": content_type}
+        self.text = text
+        self.content = content
+        self.reason = "OK" if status_code == 200 else "Error"
+
+
+class TestGeneratedImageDownload(unittest.IsolatedAsyncioTestCase):
+    async def test_follows_cdn_pointers_for_preview(self):
+        client_ref = MagicMock()
+        client_ref.authuser = 2
+        image = GeneratedImage(
+            url="https://lh3.googleusercontent.com/gg-dl/abc",
+            client_ref=client_ref,
+        )
+        session = MagicMock(spec=AsyncSession)
+        session.get = AsyncMock(
+            side_effect=[
+                _FakeResponse(text="https://work.fife.test/pointer1"),
+                _FakeResponse(text="https://lh3.test/pointer2"),
+                _FakeResponse(content_type="image/png", content=b"png-bytes"),
+            ]
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            result = await image._perform_save(
+                session, Path(directory), "preview", False, full_size=False
+            )
+            assert Path(result) == (Path(directory) / "preview.png").resolve()
+            assert Path(result).read_bytes() == b"png-bytes"
+        urls = [call.args[0] for call in session.get.await_args_list]
+        assert urls == [
+            "https://lh3.googleusercontent.com/gg-dl/abc=s1024-rw?authuser=2&alr=yes",
+            "https://work.fife.test/pointer1",
+            "https://lh3.test/pointer2",
+        ]
+        assert image.url == "https://lh3.googleusercontent.com/gg-dl/abc"
+
+    async def test_full_size_uses_rpc_url_and_d_i_chain(self):
+        client_ref = MagicMock()
+        client_ref.authuser = 2
+        client_ref._get_full_size_image = AsyncMock(return_value="https://lh3.test/original")
+        image = GeneratedImage(
+            url="https://lh3.googleusercontent.com/gg-dl/abc",
+            client_ref=client_ref,
+            cid="c_1",
+            rid="r_1",
+            rcid="rc_1",
+            image_id="http://googleusercontent.com/image_generation_content/0_1171",
+            raw_generation_data=[],
+        )
+        session = MagicMock(spec=AsyncSession)
+        session.get = AsyncMock(
+            side_effect=[
+                _FakeResponse(text="https://work.fife.test/pointer"),
+                _FakeResponse(content_type="image/png", content=b"full-png"),
+            ]
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            result = await image._perform_save(
+                session, Path(directory), "full.png", False, full_size=True
+            )
+            assert Path(result).read_bytes() == b"full-png"
+        assert session.get.await_args_list[0].args[0] == (
+            "https://lh3.test/original=d-I?authuser=2&alr=yes"
+        )
+
+    async def test_full_size_falls_back_to_2k_cdn_when_rpc_fails(self):
+        client_ref = MagicMock()
+        client_ref.authuser = 0
+        client_ref._get_full_size_image = AsyncMock(side_effect=RuntimeError("rpc failed"))
+        image = GeneratedImage(
+            url="https://lh3.googleusercontent.com/gg-dl/abc",
+            client_ref=client_ref,
+            cid="c_1",
+            rid="r_1",
+            rcid="rc_1",
+            image_id="img",
+            raw_generation_data=[],
+        )
+        session = MagicMock(spec=AsyncSession)
+        session.get = AsyncMock(
+            side_effect=[_FakeResponse(content_type="image/png", content=b"fallback")]
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            result = await image._perform_save(
+                session, Path(directory), "full.png", False, full_size=True
+            )
+            assert Path(result).read_bytes() == b"fallback"
+        url = session.get.await_args_list[0].args[0]
+        assert url == "https://lh3.googleusercontent.com/gg-dl/abc=s2048-rw?alr=yes"
+
+    async def test_preview_uses_generated_width_for_2k_output(self):
+        image = GeneratedImage(
+            url="https://lh3.googleusercontent.com/gg-dl/abc",
+            raw_generation_data=[
+                [
+                    None,
+                    None,
+                    None,
+                    [
+                        None,
+                        1,
+                        "f.png",
+                        "https://img",
+                        None,
+                        "tok",
+                        None,
+                        None,
+                        None,
+                        [1, 2],
+                        None,
+                        "image/png",
+                        None,
+                        None,
+                        None,
+                        [2048, 2048, 1],
+                    ],
+                ]
+            ],
+        )
+        session = MagicMock(spec=AsyncSession)
+        session.get = AsyncMock(
+            side_effect=[_FakeResponse(content_type="image/webp", content=b"webp-bytes")]
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            result = await image._perform_save(
+                session, Path(directory), "preview", False, full_size=False
+            )
+            assert Path(result).read_bytes() == b"webp-bytes"
+        assert session.get.await_args_list[0].args[0].endswith("=s2048-rw?alr=yes")
+
+    async def test_preview_uses_generated_height_for_portrait_2k_output(self):
+        image = GeneratedImage(
+            url="https://lh3.googleusercontent.com/gg-dl/abc",
+            raw_generation_data=[
+                [
+                    None,
+                    None,
+                    None,
+                    [
+                        None,
+                        1,
+                        "f.png",
+                        "https://img",
+                        None,
+                        "tok",
+                        None,
+                        None,
+                        None,
+                        [1, 2],
+                        None,
+                        "image/png",
+                        None,
+                        None,
+                        None,
+                        [1536, 2048, 1],
+                    ],
+                ]
+            ],
+        )
+        session = MagicMock(spec=AsyncSession)
+        session.get = AsyncMock(
+            side_effect=[_FakeResponse(content_type="image/webp", content=b"portrait")]
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            result = await image._perform_save(
+                session, Path(directory), "preview", False, full_size=False
+            )
+            assert Path(result).read_bytes() == b"portrait"
+        assert session.get.await_args_list[0].args[0].endswith("=s2048-rw?alr=yes")
+
+    async def test_preview_accepts_missing_content_type_for_image_binary(self):
+        image = GeneratedImage(url="https://lh3.googleusercontent.com/gg-dl/abc")
+        session = MagicMock(spec=AsyncSession)
+        session.get = AsyncMock(
+            side_effect=[_FakeResponse(content_type="", content=b"binary-bytes")]
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            result = await image._perform_save(
+                session, Path(directory), "preview.png", False, full_size=False
+            )
+            assert Path(result).read_bytes() == b"binary-bytes"
+
+    async def test_disk_write_error_is_not_retried_as_fetch_failure(self):
+        image = GeneratedImage(url="https://lh3.googleusercontent.com/gg-dl/abc")
+        session = MagicMock(spec=AsyncSession)
+        session.get = AsyncMock(
+            side_effect=[_FakeResponse(content_type="image/png", content=b"bytes")]
+        )
+        raised: OSError | None = None
+        with tempfile.TemporaryDirectory() as directory:
+            try:
+                with patch.object(image, "_store_response", side_effect=OSError("disk full")):
+                    await image._perform_save(
+                        session, Path(directory), "preview.png", False, full_size=False
+                    )
+            except OSError as exc:
+                raised = exc
+        assert raised is not None
+        assert session.get.await_count == 1
+
+    async def test_failed_preview_raises_without_legacy_rj_fallback(self):
+        client_ref = MagicMock()
+        client_ref.authuser = 2
+        original_url = "https://lh3.googleusercontent.com/gg-dl/abc"
+        image = GeneratedImage(url=original_url, client_ref=client_ref)
+        session = MagicMock(spec=AsyncSession)
+        session.get = AsyncMock(
+            return_value=_FakeResponse(status_code=403, content_type="text/html", text="forbidden")
+        )
+        raised: HTTPError | None = None
+        with tempfile.TemporaryDirectory() as directory:
+            try:
+                await image._perform_save(
+                    session, Path(directory), "preview", False, full_size=False
+                )
+            except HTTPError as exc:
+                raised = exc
+        assert raised is not None
+        assert session.get.await_count == 1
+        requested_url = session.get.await_args_list[0].args[0]
+        assert requested_url == f"{original_url}=s1024-rw?authuser=2&alr=yes"
+        assert "rj" not in requested_url
+        assert image.url == original_url
+
+    async def test_failed_full_size_raises_without_legacy_rj_fallback(self):
+        client_ref = MagicMock()
+        client_ref.authuser = 0
+        client_ref._get_full_size_image = AsyncMock(return_value=None)
+        original_url = "https://lh3.googleusercontent.com/gg-dl/abc"
+        image = GeneratedImage(url=original_url, client_ref=client_ref)
+        session = MagicMock(spec=AsyncSession)
+        session.get = AsyncMock(
+            return_value=_FakeResponse(status_code=403, content_type="text/html", text="forbidden")
+        )
+        raised: HTTPError | None = None
+        with tempfile.TemporaryDirectory() as directory:
+            try:
+                await image._perform_save(session, Path(directory), "full", False, full_size=True)
+            except HTTPError as exc:
+                raised = exc
+        assert raised is not None
+        assert session.get.await_count == 1
+        requested_url = session.get.await_args_list[0].args[0]
+        assert requested_url == f"{original_url}=s2048-rw?alr=yes"
+        assert "rj" not in requested_url
+        assert image.url == original_url
 
 
 class TestGeneratedVideoDownload(unittest.IsolatedAsyncioTestCase):
