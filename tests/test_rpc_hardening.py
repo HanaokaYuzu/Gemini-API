@@ -108,7 +108,7 @@ def _init_session(language: str = "vi") -> InitSession:
             exp_id=0,
         ),
         client=session,
-        cookie_source="Base Cookies",
+        cookie_source="Base cookies",
         base_psid="psid",
         cache_key=None,
     )
@@ -2152,7 +2152,7 @@ class TestBrowserCacheLookup(unittest.IsolatedAsyncioTestCase):
         ):
             session = await get_access_token({})
             try:
-                assert session.cookie_source == "Browser (firefox)"
+                assert session.cookie_source == "Browser cookies (firefox)"
                 assert session.base_psid is None
                 assert session.cache_key == BROWSER_COOKIE_CACHE_KEY
             finally:

@@ -76,7 +76,7 @@ def _init_session(
             exp_id=0,
         ),
         client=session,
-        cookie_source="Base Cookies",
+        cookie_source="Base cookies",
         base_psid=base_psid,
         cache_key=cache_key,
     )
@@ -386,6 +386,7 @@ class TestSharedCookieJar(unittest.IsolatedAsyncioTestCase):
                 await session.client.close()
 
         assert session is not None
+        assert session.cookie_source == "Shared live jar"
         assert observed == ["start"]
         assert session.client.cookies is jar
         assert extract_cookie_value(jar, "NID") == "from-init-response"
@@ -2032,7 +2033,7 @@ class TestCookieMetadataAndLifecycle(unittest.IsolatedAsyncioTestCase):
                     sent_jar = send.call_args.args[1]
                     assert extract_cookie_value(sent_jar, "__Secure-1PSID") == "new-psid"
                     assert extract_cookie_value(sent_jar, "__Secure-1PSIDTS") == "new-ts"
-                    assert session.cookie_source == "Cache"
+                    assert session.cookie_source == "Cache (account)"
                     assert session.base_psid == "old-psid"
                 finally:
                     await session.client.close()
@@ -2274,7 +2275,7 @@ class TestCookieMetadataAndLifecycle(unittest.IsolatedAsyncioTestCase):
                     {"__Secure-1PSID": "old-psid", "__Secure-1PSIDTS": "old-ts"}
                 )
                 try:
-                    assert session.cookie_source == "Base Cookies"
+                    assert session.cookie_source == "Base cookies"
                     assert session.base_psid == "old-psid"
                     assert session.access_token == "token"
                 finally:

@@ -95,10 +95,11 @@ class InitSession(NamedTuple):
     client: `curl_cffi.requests.AsyncSession`
         The session that succeeded, so the caller can reuse its TLS connection.
     cookie_source: `str`
-        Name of the cookie group that produced this session - "Cache", "Base Cookies",
-        "Browser (firefox)", "Guest". A session is accepted as soon as it yields an access
-        token, which an unauthenticated one does too, so the caller needs to know which
-        group to blame when the session turns out to be unusable.
+        Name of the cookie group that produced this session - "Cache (account)",
+        "Cache (browser)", "Shared live jar", "Base cookies", "Browser cookies (firefox)",
+        or "Guest", optionally suffixed with " + preflight cookies". A session is accepted
+        as soon as it yields an access token, which an unauthenticated one does too, so the
+        caller needs to know which group to blame when the session turns out to be unusable.
     base_psid: `str | None`
         The base ``__Secure-1PSID`` that identifies the persistent cookie cache entry
         for directly supplied cookies.
@@ -137,6 +138,14 @@ class InitSession(NamedTuple):
 _DOMAIN_NAME = "google.com"
 _COOKIE_DOMAIN = f".{_DOMAIN_NAME}"
 _COOKIE_PATH = "/"
+
+# Candidate labels for the cookie group that produced a session.
+_CACHE_SOURCE = "Cache (account)"
+_CACHE_BROWSER_SOURCE = "Cache (browser)"
+_LIVE_JAR_SOURCE = "Shared live jar"
+_BASE_COOKIES_SOURCE = "Base cookies"
+_BROWSER_SOURCE_PREFIX = "Browser cookies"
+_GUEST_SOURCE = "Guest"
 
 _ACCESS_TOKEN_RE = re.compile(r'"SNlM0e":\s*"((?:[^"\\]|\\.)*)"')
 _BUILD_LABEL_RE = re.compile(r'"cfb2h":\s*"((?:[^"\\]|\\.)*)"')
@@ -606,20 +615,20 @@ async def get_access_token(
             cache_file = get_cookies_cache_path(base_psid=base_psid, verbose=verbose)
             if use_cache and cache_file is not None and cache_file.is_file():
                 if (jar := _load_cached_jar(cache_file, jar=base_jar, verbose=verbose)) is not None:
-                    register(jar, "Cache", base_psid, pinned_base_psid=base_psid)
+                    register(jar, _CACHE_SOURCE, base_psid, pinned_base_psid=base_psid)
             elif verbose and use_cache:
                 logger.debug("Skipping loading cached cookies. Cache file not found.")
 
             if live_jar is not None:
                 register(
                     live_jar,
-                    "Base Cookies",
+                    _LIVE_JAR_SOURCE,
                     base_psid,
                     pinned_base_psid=base_psid,
                 )
             register(
                 clone_cookies(base_jar),
-                "Base Cookies",
+                _BASE_COOKIES_SOURCE,
                 base_psid,
                 pinned_base_psid=base_psid,
             )
@@ -638,7 +647,7 @@ async def get_access_token(
                 if (jar := _load_cached_jar(cache_file, verbose=verbose)) is not None:
                     register(
                         jar,
-                        "Cache (browser)",
+                        _CACHE_BROWSER_SOURCE,
                         extract_cookie_value(jar, COOKIE_1PSID),
                         pinned_cache_key=BROWSER_COOKIE_CACHE_KEY,
                     )
@@ -647,12 +656,12 @@ async def get_access_token(
             if live_jar is not None:
                 register(
                     live_jar,
-                    "Base Cookies",
+                    _LIVE_JAR_SOURCE,
                     extract_cookie_value(live_jar, COOKIE_1PSID),
                     pinned_cache_key=BROWSER_COOKIE_CACHE_KEY,
                 )
             if _jar_signature(base_jar):
-                register(clone_cookies(base_jar), "Base Cookies", None)
+                register(clone_cookies(base_jar), _BASE_COOKIES_SOURCE, None)
             if verbose and not cookie_jars_to_test:
                 logger.debug("Skipping loading base cookies. __Secure-1PSID is not provided.")
 
@@ -726,7 +735,7 @@ async def get_access_token(
                         access_token = payload.access_token
                         # For authenticated candidate groups, require a valid access token.
                         # If no access token was returned (guest page), candidate failed to authenticate.
-                        if not access_token and group_name != "Guest":
+                        if not access_token and group_name != _GUEST_SOURCE:
                             if verbose:
                                 logger.debug(
                                     f"Init attempt ({attempts}) from {group_name} returned no access token (unauthenticated)."
@@ -814,14 +823,14 @@ async def get_access_token(
                     if base_psid:
                         entry = register(
                             browser_jar,
-                            f"Browser ({browser})",
+                            f"{_BROWSER_SOURCE_PREFIX} ({browser})",
                             secure_1psid,
                             pinned_base_psid=base_psid,
                         )
                     else:
                         entry = register(
                             browser_jar,
-                            f"Browser ({browser})",
+                            f"{_BROWSER_SOURCE_PREFIX} ({browser})",
                             secure_1psid,
                             pinned_cache_key=BROWSER_COOKIE_CACHE_KEY,
                         )
@@ -906,13 +915,13 @@ async def get_access_token(
             retries = [
                 (
                     _fill_missing(jar, preflight_cookies),
-                    f"{group_name} + Preflight",
+                    f"{group_name} + preflight cookies",
                     pinned_psid,
                     pinned_cache_key,
                 )
                 for jar, group_name, pinned_psid, pinned_cache_key in cookie_jars_to_test
             ]
-            retries.append((Cookies(preflight_cookies), "Guest", None, None))
+            retries.append((Cookies(preflight_cookies), _GUEST_SOURCE, None, None))
             if result := await try_jars(retries):
                 payload, group_name, pinned_psid, pinned_cache_key = result
                 return InitSession(
