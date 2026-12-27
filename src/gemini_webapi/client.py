@@ -157,6 +157,7 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
         self,
         secure_1psid: str | None = None,
         secure_1psidts: str | None = None,
+        cookies: Cookies | dict | None = None,
         proxy: str | None = None,
         **kwargs,
     ):
@@ -194,6 +195,13 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
         self.kwargs = kwargs
         self._base_psid: str | None = secure_1psid
 
+        if cookies:
+            # Previously cookies= was silently swallowed by **kwargs, so
+            # callers passing a full cookie jar got a guest session and
+            # batchexecute 401s. Honor it via the cookies setter.
+            self.cookies = cookies
+            if not self._base_psid:
+                self._base_psid = extract_cookie_value(self._cookies, COOKIE_1PSID)
         if secure_1psid:
             self._cookies.set(COOKIE_1PSID, secure_1psid, domain=".google.com", secure=True)
             if secure_1psidts:
@@ -300,39 +308,69 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                 self.verbose = verbose
                 self.watchdog_timeout = watchdog_timeout
                 self.impersonate = impersonate
-                init_session = await get_access_token(
-                    base_cookies=self.cookies,
-                    proxy=self.proxy,
-                    verbose=self.verbose,
-                    impersonate=impersonate,
-                    verify=self.kwargs.get("verify", True),
-                )
+                # A cookie group can yield an access token yet fail the
+                # first batchexecute RPC with 401 (e.g. stale cached
+                # session). Retry excluding groups that failed that way.
+                excluded_sources: set[str] = set()
+                while True:
+                    try:
+                        init_session = await get_access_token(
+                            base_cookies=self.cookies,
+                            proxy=self.proxy,
+                            verbose=self.verbose,
+                            impersonate=impersonate,
+                            verify=self.kwargs.get("verify", True),
+                            exclude_sources=excluded_sources or None,
+                        )
 
-                init_session.client.timeout = timeout
-                self.client = init_session.client
-                self._cookie_source = init_session.cookie_source
-                self._cookies.update(self.client.cookies)
-                if not self._base_psid and self._cookies:
-                    self._base_psid = extract_cookie_value(self._cookies, COOKIE_1PSID)
-                self.access_token = init_session.access_token
-                self.build_label = init_session.build_label
-                self.session_id = init_session.session_id
-                self.language = init_session.language or DEFAULT_LANGUAGE
-                self.push_id = init_session.push_id or DEFAULT_PUSH_ID
-                self._running = True
-                self._sessionid = str(uuid.uuid4()).upper()
-                self._reqid = random.randint(10000, 99999)
+                        init_session.client.timeout = timeout
+                        self.client = init_session.client
+                        self._cookie_source = init_session.cookie_source
+                        self._cookies.update(self.client.cookies)
+                        if not self._base_psid and self._cookies:
+                            self._base_psid = extract_cookie_value(self._cookies, COOKIE_1PSID)
+                        self.access_token = init_session.access_token
+                        self.build_label = init_session.build_label
+                        self.session_id = init_session.session_id
+                        self.language = init_session.language or DEFAULT_LANGUAGE
+                        self.push_id = init_session.push_id or DEFAULT_PUSH_ID
+                        self._running = True
+                        self._sessionid = str(uuid.uuid4()).upper()
+                        self._reqid = random.randint(10000, 99999)
 
-                self.timeout = timeout
-                self.auto_close = auto_close
-                self.close_delay = close_delay
-                if self.auto_close:
-                    await self.reset_close_task()
+                        self.timeout = timeout
+                        self.auto_close = auto_close
+                        self.close_delay = close_delay
+                        if self.auto_close:
+                            await self.reset_close_task()
 
-                self.auto_refresh = auto_refresh
-                self.refresh_interval = refresh_interval
+                        self.auto_refresh = auto_refresh
+                        self.refresh_interval = refresh_interval
 
-                await self._init_rpc()
+                        # Preserve user-provided domain cookies in the live
+                        # session: essential-cookie groups alone can yield a
+                        # token yet fail batchexecute with 401, while the
+                        # full domain-matched jar succeeds.
+                        if hasattr(self.cookies, "jar"):
+                            for cookie in self.cookies.jar:
+                                if cookie.domain in (".google.com", "gemini.google.com"):
+                                    self.client.cookies.set(
+                                        str(cookie.name), str(cookie.value),
+                                        domain=cookie.domain, path=cookie.path,
+                                        secure=cookie.secure,
+                                    )
+                        await self._init_rpc()
+                        break
+                    except APIError as e:
+                        if e.status_code != 401 or len(excluded_sources) >= 3:
+                            raise
+                        excluded_sources.add(init_session.cookie_source)
+                        if verbose:
+                            logger.warning(
+                                f"Init RPC 401 from {init_session.cookie_source}; "
+                                "retrying with next cookie group."
+                            )
+                        self._running = False
 
                 if self.refresh_task:
                     self.refresh_task.cancel()

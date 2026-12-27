@@ -250,6 +250,7 @@ async def get_access_token(
     verbose: bool = False,
     impersonate: BrowserTypeLiteral = BROWSER_TYPE,
     verify: bool = True,
+    exclude_sources: set[str] | None = None,
 ) -> InitSession:
     """Send a get request to gemini.google.com for each group of available cookies and return
     the value of "SNlM0e" as access token on the first successful request.
@@ -314,6 +315,8 @@ async def get_access_token(
         base_psid = extract_cookie_value(base_jar, COOKIE_1PSID)
 
         def register(jar: Cookies, group_name: str, psid: str | None) -> None:
+            if exclude_sources and group_name in exclude_sources:
+                return
             cookie_jars_to_test.append((jar, group_name))
             if psid:
                 psidts = extract_cookie_value(jar, COOKIE_1PSIDTS) or ""
