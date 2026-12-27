@@ -52,64 +52,80 @@ class ChatMixin:
         self._recent_chats: list[ChatInfo] | None = None
 
     async def _fetch_recent_chats(self, recent: int = 13) -> None:
-        """Fetch and parse recent chats."""
+        """Fetch and parse recent chats.
+
+        The LIST_CONVERSATIONS RPC caps each response at 100 entries
+        (pinned list caps at 40) regardless of the requested count.
+        The response body is ``[None, cursor, chat_list]``; passing the
+        cursor back as the second payload element fetches the next page,
+        and an empty page marks the end. When ``recent`` exceeds one
+        page, follow the cursor until ``recent`` chats are collected or
+        the server returns an empty page.
+        """
         if not self._check_account_status():
             return
 
         recent_chats: list[ChatInfo] = []
+        seen: set[str] = set()
 
-        response_chats1 = await self._batch_execute(
-            [
-                RPCData(
-                    rpcid=GRPC.LIST_CONVERSATIONS,
-                    payload=json.dumps([recent, None, [1, None, 1]]).decode("utf-8"),
-                ),
-            ]
-        )
-        response_chats2 = await self._batch_execute(
-            [
-                RPCData(
-                    rpcid=GRPC.LIST_CONVERSATIONS,
-                    payload=json.dumps([recent, None, [0, None, 1]]).decode("utf-8"),
-                ),
-            ]
-        )
-
-        for response_chats in (response_chats1, response_chats2):
-            chats_json = extract_json_from_response(response_chats.text)
-            for part in chats_json:
-                part_body_str = get_nested_value(part, [2])
-                if not part_body_str:
-                    continue
-
-                try:
-                    part_body = json.loads(part_body_str)
-                except json.JSONDecodeError:
-                    continue
-
-                chat_list = get_nested_value(part_body, [2])
-                if isinstance(chat_list, list):
-                    for chat_data in chat_list:
-                        if isinstance(chat_data, list) and len(chat_data) > 1:
-                            cid = get_nested_value(chat_data, [0], "")
-                            title = get_nested_value(chat_data, [1], "")
-                            is_pinned = bool(get_nested_value(chat_data, [2]))
-                            timestamp_data = get_nested_value(chat_data, [5])
-                            timestamp = 0.0
-                            if isinstance(timestamp_data, list) and len(timestamp_data) >= 2:
-                                seconds = timestamp_data[0]
-                                nanos = timestamp_data[1]
-                                timestamp = float(seconds) + (float(nanos) / 1e9)
-
-                            if cid and all(c.cid != cid for c in recent_chats):
-                                recent_chats.append(
-                                    ChatInfo(
-                                        cid=cid,
-                                        title=title,
-                                        is_pinned=is_pinned,
-                                        timestamp=timestamp,
-                                    )
-                                )
+        for flag in (1, 0):
+            cursor = None
+            collected = 0
+            while collected < recent:
+                page_size = min(recent - collected, 100)
+                response_chats = await self._batch_execute(
+                    [
+                        RPCData(
+                            rpcid=GRPC.LIST_CONVERSATIONS,
+                            payload=json.dumps(
+                                [page_size, cursor, [flag, None, 1]]
+                            ).decode("utf-8"),
+                        ),
+                    ]
+                )
+                page_count = 0
+                for part in extract_json_from_response(response_chats.text):
+                    part_body_str = get_nested_value(part, [2])
+                    if not part_body_str:
+                        continue
+                    try:
+                        part_body = json.loads(part_body_str)
+                    except json.JSONDecodeError:
+                        continue
+                    if not (
+                        isinstance(part_body, list)
+                        and len(part_body) == 3
+                        and isinstance(part_body[2], list)
+                    ):
+                        continue
+                    cursor = part_body[1]
+                    for chat_data in part_body[2]:
+                        page_count += 1
+                        if not (isinstance(chat_data, list) and len(chat_data) > 1):
+                            continue
+                        cid = get_nested_value(chat_data, [0], "")
+                        if not cid or cid in seen:
+                            continue
+                        seen.add(cid)
+                        title = get_nested_value(chat_data, [1], "")
+                        is_pinned = bool(get_nested_value(chat_data, [2]))
+                        timestamp_data = get_nested_value(chat_data, [5])
+                        timestamp = 0.0
+                        if isinstance(timestamp_data, list) and len(timestamp_data) >= 2:
+                            timestamp = float(timestamp_data[0]) + (
+                                float(timestamp_data[1]) / 1e9
+                            )
+                        recent_chats.append(
+                            ChatInfo(
+                                cid=cid,
+                                title=title,
+                                is_pinned=is_pinned,
+                                timestamp=timestamp,
+                            )
+                        )
+                    break
+                collected += page_count
+                if page_count == 0 or not cursor:
                     break
 
         self._recent_chats = recent_chats
