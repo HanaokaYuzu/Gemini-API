@@ -1273,6 +1273,7 @@ class TestSignInGuard(unittest.TestCase):
             r"\"Ylro7b\":\"CgcSBWjK7pYx\" "
             r"\"45785737\":\"feeds/or3baakvdgsg4i\" "
             '"W3Yyqf":"100993285818414993121" '
+            '"ypY7lb":"drive-api-key" '
             '"h1eoVe":"https://push.clients6.google.com/upload/" '
             '"GK6dn":"https://geminiweb-pa.clients6.google.com" '
             f"gbar_={{CONFIG:{json.dumps([config0])}}}"
@@ -1284,6 +1285,7 @@ class TestSignInGuard(unittest.TestCase):
         assert payload.obfuscated_gaia_id == "100993285818414993121"
         assert payload.process_session_base_url == "https://geminiweb-pa.clients6.google.com"
         assert payload.upload_base_url == "https://push.clients6.google.com/upload/"
+        assert payload.drive_api_key == "drive-api-key"
         assert payload.rotation_settings == RotationSettings(
             page_url="https://accounts.google.com/RotateCookiesPage",
             og_pid=321,

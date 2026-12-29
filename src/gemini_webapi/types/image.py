@@ -14,6 +14,7 @@ from pydantic import Field as PydanticField
 
 from gemini_webapi.constants import BROWSER_TYPE, Headers, format_http_version
 from gemini_webapi.utils import logger
+from gemini_webapi.utils.urls import client_authuser, with_media_query
 
 _IMAGE_SIZE_SUFFIX_RE = re.compile(r"=(?:s\d+-(?:rw|rj)|d-I)(?:\?.*)?$")
 _CDN_POINTER_MAX_HOPS = 5
@@ -229,11 +230,11 @@ class GeneratedImage(Image):
         return "s1024-rw"
 
     def _cdn_url(self, base_url: str, suffix: str) -> str:
-        authuser = getattr(self.client_ref, "authuser", 0) if self.client_ref else 0
-        if not isinstance(authuser, int) or authuser < 0:
-            authuser = 0
-        query = f"authuser={authuser}&alr=yes" if authuser else "alr=yes"
-        return f"{base_url}={suffix}?{query}"
+        return with_media_query(
+            f"{base_url}={suffix}",
+            authuser=client_authuser(self.client_ref),
+            alr=True,
+        )
 
     async def _fetch_cdn_response(
         self,
@@ -386,4 +387,11 @@ class GeneratedGif(GeneratedImage):
         full_size: bool = True,
     ) -> str:
         """Download the animated image without image-CDN size suffixing."""
-        return await Image._perform_save(self, req_client, path_obj, filename, verbose)
+        url = with_media_query(self.url, authuser=client_authuser(self.client_ref))
+        response = await req_client.get(url, headers=Headers.REFERER.value)
+        if verbose:
+            logger.debug(
+                f"HTTP Request: GET {url} [{response.status_code}] "
+                f"(HTTP/{format_http_version(response.http_version)})"
+            )
+        return self._store_response(response, path_obj, filename, verbose)

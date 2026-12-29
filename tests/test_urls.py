@@ -2,7 +2,12 @@
 
 import unittest
 
-from gemini_webapi.utils.urls import with_authuser, with_authuser_path, with_authuser_query
+from gemini_webapi.utils.urls import (
+    authuser_app_path,
+    with_authuser,
+    with_authuser_path,
+    with_authuser_query,
+)
 
 
 class TestAuthuserUrlHelpers(unittest.TestCase):
@@ -37,6 +42,12 @@ class TestAuthuserUrlHelpers(unittest.TestCase):
         assert with_authuser_path("/u/2/app", 0) == "/app"
         assert with_authuser_path("/u/2", 0) == "/"
         assert with_authuser_path("/app", -1) == "/app"
+
+    def test_authuser_app_path_builds_account_scoped_app_paths(self):
+        assert authuser_app_path(0) == "/app"
+        assert authuser_app_path(0, "c_abc") == "/app/c_abc"
+        assert authuser_app_path(2) == "/u/2/app"
+        assert authuser_app_path(2, "c_abc") == "/u/2/app/c_abc"
 
     def test_with_authuser_query_preserves_and_replaces_authuser(self):
         assert (

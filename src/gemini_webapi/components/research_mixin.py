@@ -1,9 +1,19 @@
 import asyncio
+import secrets
 import time
 from collections.abc import Callable, Iterator
 from textwrap import shorten
 from typing import TYPE_CHECKING, Any, Optional
 
+import msgspec
+
+from gemini_webapi.constants import (
+    AUTHUSER_HEADER,
+    GOOGLE_DOCS_URL_PREFIX,
+    GRPC,
+    Endpoint,
+    Headers,
+)
 from gemini_webapi.exceptions import (
     APIError,
     GeminiError,
@@ -17,12 +27,17 @@ from gemini_webapi.types import (
     DeepResearchDocument,
     DeepResearchPlan,
     DeepResearchResult,
+    Notebook,
     RPCData,
 )
+from gemini_webapi.types.notebook import notebook_resource
 from gemini_webapi.utils import (
     get_nested_value,
     logger,
 )
+from gemini_webapi.utils.authorization import build_sapisidhash_authorization
+from gemini_webapi.utils.error_handling import rpc_error_detail
+from gemini_webapi.utils.urls import authuser_app_path, with_authuser_query
 
 if TYPE_CHECKING:
     from curl_cffi.requests import Response
@@ -72,11 +87,22 @@ class ResearchMixin:
     if TYPE_CHECKING:
         # Provided by GeminiClient and ChatMixin, which are composed alongside this mixin
         timeout: float
+        authuser: int
+        obfuscated_gaia_id: str | None
+        drive_api_key: str | None
+
+        @property
+        def cookies(self) -> Any: ...
+
+        @property
+        def _live_client(self) -> Any: ...
+
+        def _check_account_status(self, raise_error: bool = False) -> bool: ...
 
         async def _batch_execute(
             self,
             payloads: list[RPCData],
-            source_path: str = "/app",
+            source_path: str | None = None,
             close_on_error: bool = True,
             **kwargs,
         ) -> "Response": ...
@@ -228,6 +254,102 @@ class ResearchMixin:
         if output and (document := output.deep_research_document) and document.ready:
             return document
         return None
+
+    def _drive_authorization(self) -> str:
+        user_identifier = f"{self.obfuscated_gaia_id} " if self.obfuscated_gaia_id else ""
+        return build_sapisidhash_authorization(
+            self.cookies,
+            user_identifier=user_identifier,
+        )
+
+    async def _upload_document_to_drive(self, title: str, html_content: str) -> str:
+        boundary = f"-------{secrets.randbelow(10**21):021d}"
+        metadata = msgspec.json.encode(
+            {
+                "mimeType": "application/vnd.google-apps.document",
+                "name": title,
+            }
+        ).decode("utf-8")
+        body = (
+            f"\r\n--{boundary}\r\n"
+            "Content-Type: application/json; charset=UTF-8\r\n\r\n"
+            f"{metadata}"
+            f"\r\n--{boundary}\r\n"
+            "Content-Type: text/html; charset=UTF-8\r\n\r\n"
+            f"{html_content}"
+            f"\r\n--{boundary}--"
+        )
+        headers = {
+            **Headers.DRIVE_UPLOAD.value,
+            "Content-Type": f'multipart/related; boundary="{boundary}"',
+            AUTHUSER_HEADER: str(self.authuser),
+        }
+        if authorization := self._drive_authorization():
+            headers["Authorization"] = authorization
+        params = {"uploadType": "multipart", "fields": "id"}
+        if self.drive_api_key:
+            params["key"] = self.drive_api_key
+        response = await self._live_client.post(
+            with_authuser_query(str(Endpoint.DRIVE_UPLOAD), self.authuser),
+            params=params,
+            headers=headers,
+            data=body,
+        )
+        if not 200 <= response.status_code < 300:
+            raise APIError(
+                f"Failed to upload research report to Google Drive (HTTP {response.status_code})",
+                status_code=response.status_code,
+                response=response,
+            )
+        try:
+            payload = msgspec.json.decode(response.text)
+        except (msgspec.DecodeError, TypeError):
+            payload = None
+        document_id = payload.get("id") if isinstance(payload, dict) else None
+        if not isinstance(document_id, str) or not document_id:
+            raise APIError("Google Drive upload did not return a document id.", response=response)
+        return document_id
+
+    async def export_deep_research_to_notebook(
+        self,
+        cid: str,
+        notebook: Notebook | str,
+    ) -> str:
+        """Export a finished Deep Research report into a Notebook as a source."""
+
+        self._check_account_status(raise_error=True)
+        resource = notebook_resource(notebook)
+        if not resource:
+            raise ValueError("A valid notebook id is required.")
+        document = await self.fetch_deep_research_document(cid)
+        if document is None:
+            raise GeminiError(f"No finished deep research report found for chat {cid!r}.")
+        title = (document.title or "Deep Research Report").strip() or "Deep Research Report"
+        document_id = await self._upload_document_to_drive(title, document.to_html())
+        document_url = f"{GOOGLE_DOCS_URL_PREFIX}/{document_id}"
+        response = await self._batch_execute(
+            [
+                RPCData(
+                    rpcid=GRPC.ADD_NOTEBOOK_SOURCE,
+                    payload=msgspec.json.encode([resource, title, None, document_url]).decode(
+                        "utf-8"
+                    ),
+                ),
+            ],
+            source_path=authuser_app_path(self.authuser, cid.removeprefix("c_")),
+        )
+        bodies = list(self._parse_rpc_results(response.text, GRPC.ADD_NOTEBOOK_SOURCE))
+        for body in bodies:
+            url = body
+            if isinstance(body, list) and body:
+                url = body[0]
+            if isinstance(url, str) and url:
+                return url
+        detail = rpc_error_detail(response.text, GRPC.ADD_NOTEBOOK_SOURCE)
+        message = f"Failed to add research report to notebook {resource!r}"
+        if detail:
+            message += f": {detail}"
+        raise APIError(message, response=response)
 
     async def wait_for_deep_research(
         self,

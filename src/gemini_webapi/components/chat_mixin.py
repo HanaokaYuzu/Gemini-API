@@ -19,6 +19,7 @@ from gemini_webapi.types import (
     TaskGoal,
     TaskProgress,
 )
+from gemini_webapi.types.notebook import Notebook, normalize_notebook_id, notebook_resource
 from gemini_webapi.utils import (
     extract_deep_research_document,
     extract_deep_research_plan,
@@ -27,10 +28,44 @@ from gemini_webapi.utils import (
     get_rich_content_field,
     logger,
 )
-from gemini_webapi.utils.error_handling import format_rpc_error_detail, get_batchexecute_error
+from gemini_webapi.utils.error_handling import (
+    format_rpc_error_detail,
+    get_batchexecute_error,
+    rpc_error_detail,
+)
+from gemini_webapi.utils.urls import authuser_app_path, with_authuser_path
 
 if TYPE_CHECKING:
     from curl_cffi.requests import Response
+
+
+def _parse_chat_info(chat_data: Any) -> ChatInfo | None:
+    """Parse a chat item into :class:`ChatInfo`."""
+
+    if not (isinstance(chat_data, list) and len(chat_data) > 1):
+        return None
+    cid = get_nested_value(chat_data, [0], "")
+    if not isinstance(cid, str) or not cid:
+        return None
+    title = get_nested_value(chat_data, [1], "")
+    if not isinstance(title, str):
+        title = ""
+    is_pinned = bool(get_nested_value(chat_data, [2]))
+    timestamp_data = get_nested_value(chat_data, [5])
+    timestamp = 0.0
+    if isinstance(timestamp_data, list) and len(timestamp_data) >= 2:
+        try:
+            timestamp = float(timestamp_data[0]) + (float(timestamp_data[1]) / 1e9)
+        except (TypeError, ValueError):
+            timestamp = 0.0
+    notebook = normalize_notebook_id(get_nested_value(chat_data, [7]))
+    return ChatInfo(
+        cid=cid,
+        title=title,
+        is_pinned=is_pinned,
+        timestamp=timestamp,
+        notebook=notebook,
+    )
 
 
 def _collect_image_metadata(node: Any) -> list[list[Any]]:
@@ -70,12 +105,6 @@ def _enrich_generated_images(generated_images: list[Any], conv_turn: Any) -> Non
                 image.alt = description
 
 
-def _rpc_error_detail(response_text: str, target_id: str) -> str | None:
-    """Extract the structured server-side error for a failed batchexecute RPC part."""
-    error = get_batchexecute_error(response_text, target_id)
-    return format_rpc_error_detail(error) if error is not None else None
-
-
 class ChatMixin:
     """Mixin class providing chat management functionality for GeminiClient.
 
@@ -85,11 +114,12 @@ class ChatMixin:
     if TYPE_CHECKING:
         # Provided by GeminiClient, which composes this mixin
         timezone: str
+        authuser: int
 
         async def _batch_execute(
             self,
             payloads: list[RPCData],
-            source_path: str = "/app",
+            source_path: str | None = None,
             close_on_error: bool = True,
             **kwargs,
         ) -> "Response": ...
@@ -107,6 +137,7 @@ class ChatMixin:
         self._recent_chats: list[ChatInfo] | None = None
         self._recent_chats_next_page_token: str | None = None
         self._recent_chats_seen_page_tokens: set[str] = set()
+        self._notebook_chat_caches: dict[str, dict[str, Any]] = {}
 
     @staticmethod
     def _parse_chat_list(part_body: Any) -> tuple[list[ChatInfo], str | None]:
@@ -120,49 +151,47 @@ class ChatMixin:
         if isinstance(chat_list, list):
             seen: set[str] = set()
             for chat_data in chat_list:
-                if not (isinstance(chat_data, list) and len(chat_data) > 1):
+                chat = _parse_chat_info(chat_data)
+                if chat is None or chat.cid in seen:
                     continue
-                cid = get_nested_value(chat_data, [0], "")
-                if not cid or cid in seen:
-                    continue
-
-                title = get_nested_value(chat_data, [1], "")
-                is_pinned = bool(get_nested_value(chat_data, [2]))
-                timestamp_data = get_nested_value(chat_data, [5])
-                timestamp = 0.0
-                if isinstance(timestamp_data, list) and len(timestamp_data) >= 2:
-                    seconds = timestamp_data[0]
-                    nanos = timestamp_data[1]
-                    timestamp = float(seconds) + (float(nanos) / 1e9)
-
-                seen.add(cid)
-                chats.append(
-                    ChatInfo(
-                        cid=cid,
-                        title=title,
-                        is_pinned=is_pinned,
-                        timestamp=timestamp,
-                    )
-                )
+                seen.add(chat.cid)
+                chats.append(chat)
         return chats, next_page_token
 
+    def _chat_source_path(self, notebook: Notebook | str | None = None) -> str:
+        """Return the account-scoped page path for chat list requests."""
+        if notebook is not None:
+            if notebook_id := normalize_notebook_id(notebook):
+                return with_authuser_path(f"/notebook/{notebook_id}", self.authuser)
+            raise ValueError("A valid notebook id is required.")
+        return authuser_app_path(self.authuser)
+
     async def _fetch_chat_page(
-        self, page_size: int, page_token: str | None = None
+        self,
+        page_size: int,
+        page_token: str | None = None,
+        *,
+        notebook: Notebook | str | None = None,
     ) -> tuple[list[ChatInfo], str | None]:
         """Fetch one page of conversations using the live MaZiqc pagination payload."""
+        resource = notebook_resource(notebook) if notebook is not None else None
+        if notebook is not None and not resource:
+            raise ValueError("A valid notebook id is required.")
+        chat_filter: list[Any] = (
+            [None, None, 1, resource, 1]
+            if resource
+            else [None, None, 1, None, None, None, None, None, None, 1]
+        )
         response_chats = await self._batch_execute(
             [
                 RPCData(
                     rpcid=GRPC.LIST_CONVERSATIONS,
-                    payload=msgspec.json.encode(
-                        [
-                            page_size,
-                            page_token,
-                            [None, None, 1, None, None, None, None, None, None, 1],
-                        ]
-                    ).decode("utf-8"),
+                    payload=msgspec.json.encode([page_size, page_token, chat_filter]).decode(
+                        "utf-8"
+                    ),
                 ),
-            ]
+            ],
+            source_path=self._chat_source_path(notebook),
         )
 
         chats_json = self._parse_rpc_results(response_chats.text, GRPC.LIST_CONVERSATIONS)
@@ -181,7 +210,9 @@ class ChatMixin:
                 break
         return chats, next_page_token
 
-    async def _fetch_recent_chats(self, recent: int = 26) -> None:
+    async def _fetch_recent_chats(
+        self, recent: int = 26, *, notebook: Notebook | str | None = None
+    ) -> None:
         """Fetch the initial (newest) page of chats and retain its continuation token.
 
         The default page size follows the sidebar formula for a typical desktop
@@ -190,12 +221,49 @@ class ChatMixin:
         if not self._check_account_status():
             return
 
-        chats, next_page_token = await self._fetch_chat_page(recent, None)
+        chats, next_page_token = await self._fetch_chat_page(recent, None, notebook=notebook)
+        if notebook is not None:
+            resource = notebook_resource(notebook)
+            if not resource:
+                raise ValueError("A valid notebook id is required.")
+            self._notebook_chat_caches[resource] = {
+                "chats": chats,
+                "next_page_token": next_page_token,
+                "seen_page_tokens": set(),
+            }
+            return
         self._recent_chats = chats
         self._recent_chats_next_page_token = next_page_token
         self._recent_chats_seen_page_tokens = set()
 
-    async def fetch_more_chats(self, page_size: int = 20) -> list[ChatInfo]:
+    def _get_chat_scope(
+        self, notebook: Notebook | str | None
+    ) -> tuple[list[ChatInfo] | None, str | None, set[str]]:
+        if notebook is None:
+            return (
+                self._recent_chats,
+                self._recent_chats_next_page_token,
+                self._recent_chats_seen_page_tokens,
+            )
+        resource = notebook_resource(notebook)
+        if not resource:
+            raise ValueError("A valid notebook id is required.")
+        state = self._notebook_chat_caches.get(resource)
+        if state is None:
+            return None, None, set()
+        return state["chats"], state["next_page_token"], state["seen_page_tokens"]
+
+    def _set_chat_scope_token(self, notebook: Notebook | str | None, token: str | None) -> None:
+        if notebook is None:
+            self._recent_chats_next_page_token = token
+            return
+        resource = notebook_resource(notebook)
+        if resource and resource in self._notebook_chat_caches:
+            self._notebook_chat_caches[resource]["next_page_token"] = token
+
+    async def fetch_more_chats(
+        self, page_size: int = 20, *, notebook: Notebook | str | None = None
+    ) -> list[ChatInfo]:
         """Fetch the next page of older chats, mirroring sidebar infinite scroll.
 
         Live web requests 20 conversations per older page with the continuation token
@@ -218,27 +286,28 @@ class ChatMixin:
         if not self._check_account_status():
             logger.warning("[list_chats] Account is unavailable; cannot load older chats.")
             return []
-        if self._recent_chats is None:
+        chats, token, seen_tokens = self._get_chat_scope(notebook)
+        if chats is None:
             return []
-
-        token = self._recent_chats_next_page_token
         if not token:
             return []
-        if token in self._recent_chats_seen_page_tokens:
+        if token in seen_tokens:
             logger.warning("[list_chats] Continuation token cycle detected; stopping pagination.")
-            self._recent_chats_next_page_token = None
+            self._set_chat_scope_token(notebook, None)
             return []
 
-        page_chats, next_page_token = await self._fetch_chat_page(page_size, token)
-        self._recent_chats_seen_page_tokens.add(token)
-        if next_page_token in self._recent_chats_seen_page_tokens:
+        page_chats, next_page_token = await self._fetch_chat_page(
+            page_size, token, notebook=notebook
+        )
+        seen_tokens.add(token)
+        if next_page_token in seen_tokens:
             logger.warning("[list_chats] Continuation token cycle detected; stopping pagination.")
             next_page_token = None
 
-        seen = {chat.cid for chat in self._recent_chats}
+        seen = {chat.cid for chat in chats}
         added = [chat for chat in page_chats if chat.cid not in seen]
-        self._recent_chats.extend(added)
-        self._recent_chats_next_page_token = next_page_token
+        chats.extend(added)
+        self._set_chat_scope_token(notebook, next_page_token)
         return added
 
     def _remember_chat_turn(
@@ -248,42 +317,141 @@ class ChatMixin:
         *,
         timestamp: float | None = None,
         title: str | None = None,
+        notebook: Notebook | str | None = None,
+        notebook_known: bool = True,
     ) -> None:
-        """Update the cached conversation list after a successful non-temporary turn.
-
-        Mirrors the live web's local store update: a new or not-yet-cached conversation
-        is inserted with the generated title (or the prompt placeholder when no title
-        event arrived), an existing conversation gets its timestamp bumped, and the list
-        is sorted pinned-first then newest-first.
-        """
-        if self._recent_chats is None or not cid:
+        """Refresh cached conversation lists after a successful turn."""
+        if not cid:
             return
-
+        normalized_notebook = normalize_notebook_id(notebook)
+        notebook_changed = notebook is not None or notebook_known
+        if notebook is not None and normalized_notebook is None:
+            return
         now = time.time() if timestamp is None else timestamp
-        for index, chat in enumerate(self._recent_chats):
-            if chat.cid == cid:
-                updates: dict[str, Any] = {"timestamp": max(chat.timestamp, now)}
-                if title:
-                    updates["title"] = title
+
+        if self._recent_chats is not None:
+            for index, chat in enumerate(self._recent_chats):
+                if chat.cid == cid:
+                    updates: dict[str, Any] = {"timestamp": max(chat.timestamp, now)}
+                    if title:
+                        updates["title"] = title
+                    if notebook_changed:
+                        updates["notebook"] = normalized_notebook
+                    self._recent_chats[index] = chat.model_copy(update=updates)
+                    break
+            else:
+                self._recent_chats.append(
+                    ChatInfo(
+                        cid=cid,
+                        title=title or prompt[:128],
+                        is_pinned=False,
+                        timestamp=now,
+                        notebook=normalized_notebook,
+                    )
+                )
+            self._recent_chats.sort(key=lambda chat: (not chat.is_pinned, -chat.timestamp))
+
+        if normalized_notebook is not None:
+            resource = notebook_resource(normalized_notebook)
+            state = self._notebook_chat_caches.get(resource) if resource else None
+            if state is not None:
+                chats: list[ChatInfo] = state["chats"]
+                for index, chat in enumerate(chats):
+                    if chat.cid == cid:
+                        updates = {
+                            "timestamp": max(chat.timestamp, now),
+                            "notebook": normalized_notebook,
+                        }
+                        if title:
+                            updates["title"] = title
+                        chats[index] = chat.model_copy(update=updates)
+                        break
+                else:
+                    chats.append(
+                        ChatInfo(
+                            cid=cid,
+                            title=title or prompt[:128],
+                            is_pinned=False,
+                            timestamp=now,
+                            notebook=normalized_notebook,
+                        )
+                    )
+                chats.sort(key=lambda chat: (not chat.is_pinned, -chat.timestamp))
+        elif notebook_changed:
+            for state in self._notebook_chat_caches.values():
+                state["chats"][:] = [chat for chat in state["chats"] if chat.cid != cid]
+
+    def _cache_chat_notebook_change(
+        self,
+        cid: str,
+        notebook: Notebook | str | None,
+        chat_info: ChatInfo | None = None,
+    ) -> None:
+        """Update in-memory caches after attach/detach of an existing chat."""
+
+        normalized_notebook = normalize_notebook_id(notebook)
+        resource = notebook_resource(normalized_notebook) if normalized_notebook else None
+        if self._recent_chats is not None:
+            for index, chat in enumerate(self._recent_chats):
+                if chat.cid != cid:
+                    continue
+                updates: dict[str, Any] = {"notebook": normalized_notebook}
+                if chat_info is not None:
+                    updates["title"] = chat_info.title
+                    updates["timestamp"] = chat_info.timestamp
+                    updates["is_pinned"] = chat_info.is_pinned
                 self._recent_chats[index] = chat.model_copy(update=updates)
                 break
-        else:
-            self._recent_chats.append(
-                ChatInfo(
-                    cid=cid,
-                    title=title or prompt[:128],
-                    is_pinned=False,
-                    timestamp=now,
-                )
-            )
+            self._recent_chats.sort(key=lambda chat: (not chat.is_pinned, -chat.timestamp))
 
-        self._recent_chats.sort(key=lambda chat: (not chat.is_pinned, -chat.timestamp))
+        target_state = self._notebook_chat_caches.get(resource) if resource else None
+        for key, state in self._notebook_chat_caches.items():
+            if key != resource:
+                state["chats"][:] = [chat for chat in state["chats"] if chat.cid != cid]
+        if target_state is not None:
+            chats = target_state["chats"]
+            for index, chat in enumerate(chats):
+                if chat.cid != cid:
+                    continue
+                updates = {"notebook": normalized_notebook}
+                if chat_info is not None:
+                    updates.update(
+                        {
+                            "title": chat_info.title,
+                            "timestamp": chat_info.timestamp,
+                            "is_pinned": chat_info.is_pinned,
+                        }
+                    )
+                chats[index] = chat.model_copy(update=updates)
+                break
+            else:
+                if chat_info is not None:
+                    chats.append(chat_info.model_copy(update={"notebook": normalized_notebook}))
+                    chats.sort(key=lambda item: (not item.is_pinned, -item.timestamp))
+
+    def _forget_notebook_cache(self, notebook: Notebook | str | None) -> None:
+        """Drop cached chats belonging to a deleted Notebook."""
+
+        notebook_id = normalize_notebook_id(notebook)
+        resource = notebook_resource(notebook_id) if notebook_id else None
+        if resource:
+            self._notebook_chat_caches.pop(resource, None)
+        if notebook_id:
+            for state in self._notebook_chat_caches.values():
+                state["chats"][:] = [
+                    chat for chat in state["chats"] if chat.notebook != notebook_id
+                ]
+            if self._recent_chats is not None:
+                self._recent_chats[:] = [
+                    chat for chat in self._recent_chats if chat.notebook != notebook_id
+                ]
 
     async def fetch_all_chats(
         self,
         *,
         refresh: bool = False,
         page_size: int = 20,
+        notebook: Notebook | str | None = None,
     ) -> list[ChatInfo] | None:
         """Explicitly load every remaining older page of chat history.
 
@@ -296,6 +464,8 @@ class ChatMixin:
             Reload the newest page from Gemini before loading older pages.
         page_size: `int`, optional
             Number of chats requested per older page, by default 20.
+        notebook: `str | Notebook`, optional
+            Restrict to chats inside this Notebook.
 
         Returns
         -------
@@ -309,16 +479,28 @@ class ChatMixin:
         if refresh:
             if not self._check_account_status():
                 return None
-            await self._fetch_recent_chats()
-        if self._recent_chats is None:
+            await self._fetch_recent_chats(notebook=notebook)
+        if notebook is not None:
+            resource = notebook_resource(notebook)
+            if not resource:
+                raise ValueError("A valid notebook id is required.")
+            if resource not in self._notebook_chat_caches:
+                if not self._check_account_status():
+                    return None
+                await self._fetch_recent_chats(notebook=notebook)
+        chats, _, _ = self._get_chat_scope(notebook)
+        if chats is None:
             return None
 
-        while self._recent_chats_next_page_token:
-            token = self._recent_chats_next_page_token
-            await self.fetch_more_chats(page_size=page_size)
-            if self._recent_chats_next_page_token == token:
+        while True:
+            _, token, _ = self._get_chat_scope(notebook)
+            if not token:
                 break
-        return list(self._recent_chats)
+            await self.fetch_more_chats(page_size=page_size, notebook=notebook)
+            _, next_token, _ = self._get_chat_scope(notebook)
+            if next_token == token:
+                break
+        return list(chats)
 
     async def list_chats(
         self,
@@ -326,6 +508,7 @@ class ChatMixin:
         *,
         refresh: bool = False,
         page_size: int = 20,
+        notebook: Notebook | str | None = None,
     ) -> list[ChatInfo] | None:
         """List currently loaded conversations, optionally loading up to a limit.
 
@@ -347,6 +530,8 @@ class ChatMixin:
             conversations were added or changed elsewhere.
         page_size: `int`, optional
             Number of chats requested per older page, by default 20 (live web value).
+        notebook: `str | Notebook`, optional
+            Restrict results to chats inside this Notebook.
 
         Returns
         -------
@@ -362,19 +547,56 @@ class ChatMixin:
         if refresh:
             if not self._check_account_status():
                 return None
-            await self._fetch_recent_chats()
-        if self._recent_chats is None:
+            await self._fetch_recent_chats(notebook=notebook)
+        if notebook is not None:
+            resource = notebook_resource(notebook)
+            if not resource:
+                raise ValueError("A valid notebook id is required.")
+            if resource not in self._notebook_chat_caches:
+                if not self._check_account_status():
+                    return None
+                await self._fetch_recent_chats(notebook=notebook)
+        chats, _, _ = self._get_chat_scope(notebook)
+        if chats is None:
             return None
 
         if limit is not None:
-            while self._recent_chats_next_page_token and len(self._recent_chats) < limit:
-                token = self._recent_chats_next_page_token
-                await self.fetch_more_chats(page_size=page_size)
-                if self._recent_chats_next_page_token == token:
+            while True:
+                _, token, _ = self._get_chat_scope(notebook)
+                if not token or len(chats) >= limit:
                     break
-            return list(self._recent_chats[:limit])
+                await self.fetch_more_chats(page_size=page_size, notebook=notebook)
+                _, next_token, _ = self._get_chat_scope(notebook)
+                if next_token == token:
+                    break
+            return list(chats[:limit])
 
-        return list(self._recent_chats)
+        return list(chats)
+
+    async def get_chat_notebook(self, cid: str) -> str | None:
+        """Return the Notebook UUID for a chat, or ``None``."""
+
+        if not cid:
+            return None
+        self._check_account_status(raise_error=True)
+        response = await self._batch_execute(
+            [
+                RPCData(
+                    rpcid=GRPC.LIST_CONVERSATIONS,
+                    payload=msgspec.json.encode([1, None, [None, None, 1, None, 1, cid]]).decode(
+                        "utf-8"
+                    ),
+                ),
+            ],
+            source_path=authuser_app_path(self.authuser, cid.removeprefix("c_")),
+        )
+        bodies = list(self._parse_rpc_results(response.text, GRPC.LIST_CONVERSATIONS))
+        for part_body in bodies:
+            chats, _ = self._parse_chat_list(part_body)
+            for chat in chats:
+                if chat.cid == cid:
+                    return chat.notebook
+        return None
 
     async def read_chat(self, cid: str, limit: int = 10) -> ChatHistory | None:
         """Fetch the complete conversation history by chat ID, ordered from the latest turn to the oldest.
@@ -411,14 +633,15 @@ class ChatMixin:
                     ).decode("utf-8"),
                 ),
             ],
-            source_path=f"/app/{cid.removeprefix('c_')}",
+            source_path=authuser_app_path(self.authuser, cid.removeprefix("c_")),
         )
         bodies = list(self._parse_rpc_results(response.text, GRPC.LIST_CONVERSATION_TURNS))
         if not bodies:
-            if detail := _rpc_error_detail(response.text, GRPC.LIST_CONVERSATION_TURNS):
+            if detail := rpc_error_detail(response.text, GRPC.LIST_CONVERSATION_TURNS):
                 raise APIError(f"Failed to read chat {cid!r}: {detail}", response=response)
             return None
 
+        notebook: str | None = None
         for part_body in bodies:
             turns_data = get_nested_value(part_body, [0])
             if not turns_data:
@@ -426,6 +649,8 @@ class ChatMixin:
 
             chat_turns = []
             for conv_turn in turns_data:
+                if notebook is None:
+                    notebook = normalize_notebook_id(get_nested_value(conv_turn, [7]))
                 rid = get_nested_value(conv_turn, [0, 1], "")
                 turn_model_id = get_nested_value(conv_turn, [2, 4], "") or None
 
@@ -544,7 +769,7 @@ class ChatMixin:
                 if user_text := get_nested_value(conv_turn, [2, 0, 0], ""):
                     chat_turns.append(ChatTurn(role="user", text=user_text))
 
-            return ChatHistory(cid=cid, turns=chat_turns)
+            return ChatHistory(cid=cid, turns=chat_turns, notebook=notebook)
 
         return None
 
@@ -630,10 +855,10 @@ class ChatMixin:
                     payload=msgspec.json.encode([cid]).decode("utf-8"),
                 ),
             ],
-            source_path=f"/app/{cid.removeprefix('c_')}",
+            source_path=authuser_app_path(self.authuser, cid.removeprefix("c_")),
         )
         if not list(self._parse_rpc_results(response.text, GRPC.DELETE_CONVERSATION)):
-            detail = _rpc_error_detail(response.text, GRPC.DELETE_CONVERSATION)
+            detail = rpc_error_detail(response.text, GRPC.DELETE_CONVERSATION)
             message = f"Failed to delete chat {cid!r}"
             if detail:
                 message += f": {detail}"
@@ -772,7 +997,7 @@ class ChatMixin:
         self._check_account_status(raise_error=True)
         response = await self._batch_execute(
             [RPCData(rpcid=GRPC.LIST_REMY_SCHEDULES, payload="[]")],
-            source_path="/scheduled",
+            source_path=with_authuser_path("/scheduled", self.authuser),
         )
         schedules: list[RemySchedule] = []
         for body in self._parse_rpc_results(response.text, GRPC.LIST_REMY_SCHEDULES):
@@ -797,7 +1022,7 @@ class ChatMixin:
                     payload=msgspec.json.encode([schedule_id]).decode("utf-8"),
                 ),
             ],
-            source_path="/scheduled",
+            source_path=with_authuser_path("/scheduled", self.authuser),
         )
         for body in self._parse_rpc_results(response.text, GRPC.READ_REMY_SCHEDULE):
             schedule = RemySchedule.from_rpc(body)
@@ -834,7 +1059,7 @@ class ChatMixin:
                     payload=msgspec.json.encode([schedule]).decode("utf-8"),
                 ),
             ],
-            source_path="/scheduled",
+            source_path=with_authuser_path("/scheduled", self.authuser),
         )
         for body in self._parse_rpc_results(response.text, GRPC.CREATE_REMY_SCHEDULE):
             created = RemySchedule.from_rpc(body)
@@ -855,7 +1080,7 @@ class ChatMixin:
                     payload=msgspec.json.encode([payload]).decode("utf-8"),
                 ),
             ],
-            source_path="/scheduled",
+            source_path=with_authuser_path("/scheduled", self.authuser),
         )
         for body in self._parse_rpc_results(response.text, GRPC.UPDATE_REMY_SCHEDULE):
             updated = RemySchedule.from_rpc(body)
@@ -881,5 +1106,5 @@ class ChatMixin:
                     payload=msgspec.json.encode([schedule_id]).decode("utf-8"),
                 ),
             ],
-            source_path="/scheduled",
+            source_path=with_authuser_path("/scheduled", self.authuser),
         )

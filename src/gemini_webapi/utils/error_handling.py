@@ -58,7 +58,9 @@ def parse_reset_time(value: Any) -> Any:
         text = value.strip()
         if not text:
             return None
-        iso = f"{text[:-1]}+00:00" if text.endswith("Z") else text
+        iso = text
+        if iso.endswith("Z"):
+            iso = f"{iso.removesuffix('Z')}+00:00"
         try:
             parsed = datetime.fromisoformat(iso)
             return parsed.astimezone(UTC) if parsed.tzinfo else parsed.replace(tzinfo=UTC)
@@ -379,6 +381,13 @@ def parse_batchexecute_executor_error(part: Any) -> RpcErrorInfo | None:
         grpc_code=code,
         status_message=f"RPC executor service threw an error{suffix}!",
     )
+
+
+def rpc_error_detail(response_text: str, target_id: str) -> str | None:
+    """Return a formatted error detail for a batchexecute target, if present."""
+
+    error = get_batchexecute_error(response_text, target_id)
+    return format_rpc_error_detail(error) if error is not None else None
 
 
 def get_batchexecute_error(response_text: str, target_id: str) -> RpcErrorInfo | None:

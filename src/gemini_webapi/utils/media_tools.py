@@ -328,8 +328,7 @@ def _iter_follow_up_markup(text: str) -> Iterator[_MarkupTag]:
             continue
         body = text[after_name:index].rstrip()
         self_closing = closing or body.endswith("/")
-        if body.endswith("/"):
-            body = body[:-1]
+        body = body.removesuffix("/")
         yield _MarkupTag(start, index + 1, name, closing, self_closing, body)
         position = index + 1
 

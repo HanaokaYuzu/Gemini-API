@@ -308,6 +308,9 @@ class TestSkillMixin(unittest.IsolatedAsyncioTestCase):
         assert first_call.kwargs.get("data") is None
 
         finalize_call = session.post.await_args_list[1]
+        assert finalize_call.args[0] == (
+            "https://contribution.usercontent.google.com/upload/next?authuser=2"
+        )
         finalize_headers = finalize_call.kwargs["headers"]
         assert finalize_headers["Content-Type"] == "application/zip"
         assert finalize_headers["X-Goog-Upload-Command"] == "upload, finalize"

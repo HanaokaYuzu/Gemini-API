@@ -54,6 +54,10 @@ DEFAULT_METADATA = ["", "", "", None, None, None, None, None, None, ""]
 
 DEFAULT_LANGUAGE = "en"
 DEFAULT_PUSH_ID = "feeds/mcudyrk2a4khkz"
+GEMINI_ORIGIN = "https://gemini.google.com"
+NOTEBOOK_URL_PREFIX = f"{GEMINI_ORIGIN}/notebook"
+GOOGLE_DOCS_URL_PREFIX = "https://docs.google.com/document/d"
+AUTHUSER_HEADER = "X-Goog-AuthUser"
 
 COOKIE_CACHE_PREFIX = ".cached_cookies_"
 COOKIE_CACHE_EXTENSION = ".json"
@@ -70,6 +74,7 @@ class Endpoint(StrEnum):
     UPLOAD = "https://push.clients6.google.com/upload/"
     SKILL_UPLOAD = "https://contribution.usercontent.google.com/upload"
     BATCH_EXEC = "https://gemini.google.com/_/BardChatUi/data/batchexecute"
+    DRIVE_UPLOAD = "https://clients6.google.com/upload/drive/v3/files"
     USAGE_PAGE = "https://gemini.google.com/usage"
     GRAPHQL_USAGE = (
         "https://gemini.google.com/_/BardChatUi/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery"
@@ -87,6 +92,14 @@ class GRPC(StrEnum):
     UPDATE_CONVERSATION = "MUAZcd"
     MARK_LAST_CONVERSATION_TURN = "kOWVAe"
     GENERATE_HEADLINE = "ukz1Fe"
+
+    # Notebook methods
+    LIST_NOTEBOOKS = "CNgdBe"
+    GET_NOTEBOOK = "HcT8bb"
+    CREATE_NOTEBOOK = "oMH3Zd"
+    UPDATE_NOTEBOOK = "kHv0Vd"
+    DELETE_NOTEBOOK = "Nwkn9"
+    ADD_NOTEBOOK_SOURCE = "N85E0b"
 
     # Skills methods
     LIST_MANAGED_SKILLS = "cCSu7"
@@ -155,12 +168,11 @@ class GRPC(StrEnum):
 
 # Header sets are built here rather than inline in `Headers` so that every enum
 # member is a plain reference, keeping them recognizable as members to linters
-_GEMINI_ORIGIN = "https://gemini.google.com"
 _REFERER_ONLY_HEADERS = {
-    "Referer": f"{_GEMINI_ORIGIN}/",
+    "Referer": f"{GEMINI_ORIGIN}/",
 }
 _REFERER_HEADERS = {
-    "Origin": _GEMINI_ORIGIN,
+    "Origin": GEMINI_ORIGIN,
     **_REFERER_ONLY_HEADERS,
 }
 _SAME_DOMAIN_HEADERS = {
@@ -194,6 +206,11 @@ _ROTATE_COOKIES_HEADERS = {
     "Sec-Fetch-Site": "same-origin",
 }
 _UPLOAD_HEADERS = {"X-Tenant-Id": "bard-storage"}
+_DRIVE_UPLOAD_HEADERS = {
+    **_REFERER_HEADERS,
+    "Accept": "*/*",
+    "X-Requested-With": "XMLHttpRequest",
+}
 
 
 class Headers(Enum):
@@ -205,6 +222,7 @@ class Headers(Enum):
     ROTATE_COOKIES_PAGE = _ROTATE_COOKIES_PAGE_HEADERS
     ROTATE_COOKIES = _ROTATE_COOKIES_HEADERS
     UPLOAD = _UPLOAD_HEADERS
+    DRIVE_UPLOAD = _DRIVE_UPLOAD_HEADERS
 
 
 class AccountStatus(IntEnum):

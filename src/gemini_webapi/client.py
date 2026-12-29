@@ -23,7 +23,7 @@ from curl_cffi.requests import AsyncSession, BrowserTypeLiteral, Cookies, Respon
 from curl_cffi.requests.exceptions import ConnectionError as CurlConnectionError
 from curl_cffi.requests.exceptions import ReadTimeout
 
-from .components import ChatMixin, ResearchMixin, SkillMixin
+from .components import ChatMixin, NotebookMixin, ResearchMixin, SkillMixin
 from .constants import (
     ARTIFACTS_RE,
     ATTACHMENT_IMAGE_TAG_PARTIAL_RE,
@@ -68,6 +68,7 @@ from .types import (
     MediaTool,
     ModelOutput,
     MusicOptions,
+    Notebook,
     RPCData,
     Skill,
     TaskGoal,
@@ -75,6 +76,7 @@ from .types import (
     VideoOptions,
     WebImage,
 )
+from .types.notebook import normalize_notebook_id, notebook_resource
 from .types.thinking import ThinkingLevel, thinking_level_field
 from .utils import (
     InitSession,
@@ -134,7 +136,7 @@ from .utils.model_header import (
     build_model_headers,
 )
 from .utils.process_session import ProcessSessionClient
-from .utils.urls import with_authuser, with_authuser_path
+from .utils.urls import authuser_app_path, with_authuser, with_authuser_path
 
 # Cookies a Cookie header scopes to Gemini itself. Sent to the media download host
 # (lh3.google.com), they turn the download into a 403. OSID/__Secure-OSID are host-only;
@@ -350,7 +352,7 @@ def _host_only_domain(domain: str | None) -> str:
     raw = str(domain or "").strip()
     if not raw or raw.lstrip(".").lower() == "google.com":
         return "accounts.google.com"
-    return raw[1:] if raw.startswith(".") else raw
+    return raw.removeprefix(".")
 
 
 def _make_host_cookie(
@@ -420,7 +422,7 @@ def _cookie_jar(cookies: Cookies | dict[str, str] | str) -> Cookies:
     return jar
 
 
-class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
+class GeminiClient(ChatMixin, SkillMixin, ResearchMixin, NotebookMixin):
     """Async requests client interface for gemini.google.com.
 
     Pass the `Cookie` request header of a signed-in `gemini.google.com` session as `cookies`.
@@ -463,6 +465,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
         "_memory_options_enabled",
         "_model_registry",
         "_model_slugs",
+        "_notebook_chat_caches",  # From ChatMixin
         "_personal_context_disabled",
         "_process_session",
         "_ps_lock",
@@ -488,6 +491,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
         "client_pctx",
         "close_delay",
         "close_task",
+        "drive_api_key",
         "impersonate",
         "kwargs",
         "language",
@@ -536,6 +540,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
         self.access_token: str | None = None
         self.server_token: str | None = None
         self.api_key: str | None = None
+        self.drive_api_key: str | None = None
         self.client_pctx: str | None = None
         self.skill_push_id: str | None = None
         self.obfuscated_gaia_id: str | None = None
@@ -820,6 +825,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                 self.access_token = init_session.access_token
                 self.server_token = init_session.server_token
                 self.api_key = init_session.api_key
+                self.drive_api_key = init_session.drive_api_key
                 self.client_pctx = init_session.client_pctx
                 self.skill_push_id = init_session.skill_push_id
                 self.obfuscated_gaia_id = init_session.obfuscated_gaia_id
@@ -2218,6 +2224,30 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
             finally:
                 self._botguard = None
 
+    async def _resolve_chat_notebook(
+        self,
+        chat: Optional["ChatSession"],
+        notebook: Notebook | str | None,
+        temporary: bool,
+    ) -> str | None:
+        """Resolve the effective Notebook UUID for a turn and cache it on the session."""
+
+        requested_notebook = normalize_notebook_id(notebook)
+        if notebook is not None and requested_notebook is None:
+            raise ValueError(f"Invalid notebook reference: {notebook!r}")
+        if isinstance(chat, ChatSession):
+            if requested_notebook:
+                chat.notebook = requested_notebook
+                chat._notebook_checked = True
+            if chat.cid and chat.notebook is None and not chat._notebook_checked and not temporary:
+                detected = await self.get_chat_notebook(chat.cid)
+                chat.notebook = detected
+                chat._notebook_checked = True
+            requested_notebook = normalize_notebook_id(chat.notebook) or requested_notebook
+        if temporary and requested_notebook:
+            raise ValueError("Notebooks cannot be used with temporary chats.")
+        return requested_notebook
+
     async def _generate_process_session(
         self,
         prompt: str,
@@ -2235,19 +2265,23 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
         edit_parent_rid: str = "",
         edit_parent_rcid: str = "",
         yield_partial_reasoning: bool = True,
+        notebook: Notebook | str | None = None,
     ) -> AsyncGenerator[ModelOutput, None]:
         """Generate one turn through the WebChannel ``processSession`` transport."""
         selected = model or self._default_model()
         if selected is None:
             raise APIError("No model is available for processSession. Call client.init() first.")
 
-        last_texts: dict[str, str] = session_state["last_texts"]
-        last_thoughts: dict[str, str] = session_state["last_thoughts"]
         if isinstance(chat, ChatSession) and (
             (chat._temporary is not None and chat._temporary != temporary)
             or (temporary and chat._temporary is None and chat.cid)
         ):
             chat._reset_context()
+        requested_notebook = await self._resolve_chat_notebook(chat, notebook, temporary)
+        notebook_context = notebook_resource(requested_notebook) or ""
+
+        last_texts: dict[str, str] = session_state["last_texts"]
+        last_thoughts: dict[str, str] = session_state["last_thoughts"]
         cid = chat.cid if chat else ""
         rid = chat.rid if chat else ""
         rcid = ""
@@ -2317,6 +2351,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                     task_mode=task_mode,
                     edit_parent_rid=edit_parent_rid,
                     edit_parent_rcid=edit_parent_rcid,
+                    notebook=notebook_context,
                     prompt_payload=prompt_payload if prompt_in_meta else None,
                 )
                 stream_task_events: list[dict[str, Any]] = []
@@ -2571,6 +2606,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                     if not edit_prompt:
                         chat._turn_index = turn_index + 1
                     chat._temporary = temporary
+                    chat._notebook_checked = True
                 if isinstance(session_state, dict):
                     session_state["final_cid"] = cid
             finally:
@@ -2680,6 +2716,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
         edit_parent_rid: str = "",
         edit_parent_rcid: str = "",
         follow_up: FollowUpSuggestion | dict[str, Any] | None = None,
+        notebook: Notebook | str | None = None,
         **kwargs,
     ) -> ModelOutput:
         """Generates contents with prompt.
@@ -2725,6 +2762,8 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
         follow_up: `FollowUpSuggestion | dict`, optional
             A follow-up or elicitation suggestion from ``response.follow_ups``.
             Sends the card type and label/intent metadata used by the web UI.
+        notebook: `Notebook | str`, optional
+            Notebook to run this turn in.
         kwargs: `dict`, optional
             Additional arguments which will be passed to the post request.
             Refer to `curl_cffi.requests.AsyncSession.request` for more information.
@@ -2807,6 +2846,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                 edit_parent_rid=edit_parent_rid,
                 edit_parent_rcid=edit_parent_rcid,
                 yield_partial_reasoning=False,
+                notebook=notebook,
                 **kwargs,
             ):
                 has_payload = bool(
@@ -2900,6 +2940,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
         edit_parent_rid: str = "",
         edit_parent_rcid: str = "",
         follow_up: FollowUpSuggestion | dict[str, Any] | None = None,
+        notebook: Notebook | str | None = None,
         **kwargs,
     ) -> AsyncGenerator[ModelOutput, None]:
         """Generates contents with prompt in streaming mode.
@@ -2948,6 +2989,8 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
             Parent model turn reply candidate id for edit-prompt requests.
         follow_up: `FollowUpSuggestion | dict`, optional
             A follow-up or elicitation suggestion from ``response.follow_ups``.
+        notebook: `Notebook | str`, optional
+            Notebook to run this turn in.
         kwargs: `dict`, optional
             Additional arguments passed to `curl_cffi.requests.AsyncSession.stream`.
 
@@ -3025,6 +3068,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                 edit_parent_rid=edit_parent_rid,
                 edit_parent_rcid=edit_parent_rcid,
                 yield_partial_reasoning=True,
+                notebook=notebook,
                 **kwargs,
             )
             try:
@@ -3063,6 +3107,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
         edit_parent_rid: str = "",
         edit_parent_rcid: str = "",
         yield_partial_reasoning: bool = True,
+        notebook: Notebook | str | None = None,
         **kwargs,
     ) -> AsyncGenerator[ModelOutput, None]:
         """Send one content-generation turn over the processSession transport."""
@@ -3086,6 +3131,19 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                 f"{model_label} is not available for use. Account status: {self.account_status.name} - {self.account_status.description}"
             )
 
+        requested_notebook = normalize_notebook_id(notebook)
+        if notebook is not None and requested_notebook is None:
+            raise ValueError(f"Invalid notebook reference: {notebook!r}")
+        if chat and requested_notebook:
+            existing_notebook = normalize_notebook_id(getattr(chat, "notebook", None))
+            if existing_notebook and existing_notebook != requested_notebook:
+                raise ValueError(
+                    "Chat session belongs to a different notebook; create a new ChatSession "
+                    "or move the chat first."
+                )
+        if requested_notebook and temporary:
+            raise ValueError("Notebooks cannot be used with temporary chats.")
+
         chat_backup: dict[str, Any] | None = None
         if chat:
             chat_backup = {
@@ -3097,6 +3155,8 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                 "rcid": getattr(chat, "rcid", ""),
                 "_turn_index": getattr(chat, "_turn_index", 0),
                 "_process_token": getattr(chat, "_process_token", ""),
+                "notebook": getattr(chat, "_notebook", None),
+                "_notebook_checked": getattr(chat, "_notebook_checked", False),
             }
 
         if session_state is None:
@@ -3133,6 +3193,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                 edit_parent_rid=edit_parent_rid,
                 edit_parent_rcid=edit_parent_rcid,
                 yield_partial_reasoning=yield_partial_reasoning,
+                notebook=notebook,
             )
             try:
                 async for process_output in stream:
@@ -3151,6 +3212,8 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                 chat.rcid = chat_backup["rcid"]
                 chat._turn_index = chat_backup["_turn_index"]
                 chat._process_token = chat_backup["_process_token"]
+                chat._notebook = chat_backup["notebook"]
+                chat._notebook_checked = chat_backup["_notebook_checked"]
             enriched = await self._enrich_usage_limit_error(exc)
             if enriched is not exc:
                 raise enriched from exc
@@ -3165,15 +3228,23 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                 chat.rcid = chat_backup["rcid"]
                 chat._turn_index = chat_backup["_turn_index"]
                 chat._process_token = chat_backup["_process_token"]
+                chat._notebook = chat_backup["notebook"]
+                chat._notebook_checked = chat_backup["_notebook_checked"]
             raise
 
         final_cid = last_cid or str(session_state.get("final_cid") or "")
         final_title = str(session_state.get("title") or "") or None
         if final_cid and not temporary:
+            resolved_notebook = (
+                normalize_notebook_id(getattr(chat, "notebook", None))
+                if chat
+                else requested_notebook
+            )
             self._remember_chat_turn(
                 final_cid,
                 prompt,
                 title=final_title,
+                notebook=resolved_notebook,
             )
 
     async def _enrich_usage_limit_error(
@@ -3596,7 +3667,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                     payload=msgspec.json.encode(payload).decode("utf-8"),
                 )
             ],
-            source_path=f"/app/{image.cid.removeprefix('c_')}",
+            source_path=authuser_app_path(self.authuser, image.cid.removeprefix("c_")),
             **kwargs,
         )
         data: Any = None
@@ -3673,7 +3744,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
     async def _batch_execute(
         self,
         payloads: list[RPCData],
-        source_path: str = "/app",
+        source_path: str | None = None,
         close_on_error: bool = True,
         **kwargs,
     ) -> Response:
@@ -3699,6 +3770,8 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
         """
         _reqid = self._reqid
         self._reqid += 100000
+        if source_path is None:
+            source_path = authuser_app_path(self.authuser)
 
         try:
             params: dict[str, Any] = {
@@ -3818,11 +3891,15 @@ class ChatSession:
         account's default model.
     skills: `Skill | str | Sequence[Skill | str]`, optional
         Managed skill(s) attached to turns in this session.
+    notebook: `Notebook | str`, optional
+        Notebook to run the conversation in; auto-detected when resuming a chat.
 
     """
 
     __slots__ = [
         "__metadata",
+        "_notebook",
+        "_notebook_checked",
         "_process_token",
         "_task_mode",
         "_temporary",
@@ -3842,6 +3919,7 @@ class ChatSession:
         rcid: str = "",  # reply candidate id
         model: AvailableModel | str | None = None,
         skills: Skill | str | Sequence[Skill | str] | None = None,
+        notebook: Notebook | str | None = None,
     ):
         self.__metadata: list[Any] = DEFAULT_METADATA.copy()
         self.geminiclient: GeminiClient = geminiclient
@@ -3852,6 +3930,8 @@ class ChatSession:
         self._process_token: str = ""
         self._temporary: bool | None = None
         self._task_mode: bool = False
+        self._notebook: str | None = None
+        self._notebook_checked: bool = False
 
         if metadata:
             self.metadata = metadata
@@ -3861,6 +3941,9 @@ class ChatSession:
             self.rid = rid
         if rcid:
             self.rcid = rcid
+        if notebook is not None:
+            self.notebook = notebook
+            self._notebook_checked = True
 
     def _reset_context(self) -> None:
         """Drop prior conversation state when switching temporary mode."""
@@ -3868,6 +3951,8 @@ class ChatSession:
         self.last_output = None
         self._turn_index = 0
         self._process_token = ""
+        self._notebook = None
+        self._notebook_checked = False
 
     def __str__(self):
         return f"ChatSession(cid={self.cid!r}, rid={self.rid!r}, rcid={self.rcid!r})"
@@ -4260,6 +4345,19 @@ class ChatSession:
             if turn.role == "model" and turn.model_output and turn.model_output.task_progress:
                 return turn.model_output.task_progress
         return None
+
+    @property
+    def notebook(self) -> str | None:
+        """Notebook UUID this session runs in, if any."""
+
+        return self._notebook
+
+    @notebook.setter
+    def notebook(self, value: Notebook | str | None) -> None:
+        normalized = normalize_notebook_id(value)
+        if value is not None and normalized is None:
+            raise ValueError(f"Invalid notebook reference: {value!r}")
+        self._notebook = normalized
 
     @property
     def metadata(self):

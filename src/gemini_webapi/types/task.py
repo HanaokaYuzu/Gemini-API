@@ -27,7 +27,9 @@ def _parse_timestamp(value: Any) -> datetime | None:
             return None
     if isinstance(value, str) and value:
         try:
-            text = f"{value[:-1]}+00:00" if value.endswith("Z") else value
+            text = value
+            if text.endswith("Z"):
+                text = f"{text.removesuffix('Z')}+00:00"
             text = _ISO_FRACTION_RE.sub(r".\1", text)
             parsed = datetime.fromisoformat(text)
             return parsed.astimezone(UTC) if parsed.tzinfo else parsed.replace(tzinfo=UTC)

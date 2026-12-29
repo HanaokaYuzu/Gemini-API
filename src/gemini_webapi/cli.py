@@ -13,8 +13,8 @@ from urllib.parse import urlparse
 
 from .client import GeminiClient
 from .constants import COOKIE_1PSID, COOKIE_1PSIDTS, AccountStatus
-from .exceptions import AuthError
-from .types import GeneratedImage, Image, ModelOutput, WebImage
+from .exceptions import APIError, AuthError, GeminiError
+from .types import GeneratedImage, Image, ModelOutput, Notebook, NotebookType, WebImage
 from .utils import (
     load_cookies_file,
     load_netscape_cookies_file,
@@ -188,6 +188,9 @@ async def cmd_ask(args: argparse.Namespace) -> int:
         files = [args.image] if getattr(args, "image", None) else None
         temporary = getattr(args, "temporary", False)
         task_mode = getattr(args, "task_mode", False)
+        notebook = getattr(args, "notebook", None)
+        if temporary and notebook:
+            raise SystemExit("--notebook cannot be used with --temporary")
         output = await _run_generation(
             args,
             lambda: client.generate_content(
@@ -196,6 +199,7 @@ async def cmd_ask(args: argparse.Namespace) -> int:
                 model=args.model,
                 temporary=temporary,
                 task_mode=task_mode,
+                notebook=notebook,
             ),
             lambda: client.generate_content_stream(
                 args.prompt,
@@ -203,6 +207,7 @@ async def cmd_ask(args: argparse.Namespace) -> int:
                 model=args.model,
                 temporary=temporary,
                 task_mode=task_mode,
+                notebook=notebook,
             ),
         )
         _print_images(output)
@@ -216,13 +221,18 @@ async def cmd_ask(args: argparse.Namespace) -> int:
 async def cmd_reply(args: argparse.Namespace) -> int:
     client, file_cookies = await _init_client(args)
     try:
+        temporary = getattr(args, "temporary", False)
+        notebook = getattr(args, "notebook", None)
+        if temporary and notebook:
+            raise SystemExit("--notebook cannot be used with --temporary")
         latest = await client.fetch_latest_chat_response(args.chat_id)
         chat_kwargs: dict[str, object] = {"cid": args.chat_id, "model": args.model}
         if latest:
             chat_kwargs["metadata"] = list(latest.metadata)
             chat_kwargs["rcid"] = latest.rcid
+        if notebook:
+            chat_kwargs["notebook"] = notebook
         chat = client.start_chat(**chat_kwargs)
-        temporary = getattr(args, "temporary", False)
         task_mode = True if getattr(args, "task_mode", False) else None
 
         output = await _run_generation(
@@ -251,8 +261,14 @@ async def cmd_edit(args: argparse.Namespace) -> int:
     try:
         files = [args.image] if getattr(args, "image", None) else None
         temporary = getattr(args, "temporary", False)
+        notebook = getattr(args, "notebook", None)
+        if temporary and notebook:
+            raise SystemExit("--notebook cannot be used with --temporary")
         turn_index = getattr(args, "turn_index", None)
-        chat = client.start_chat(cid=args.chat_id, model=args.model)
+        chat_kwargs: dict[str, object] = {"cid": args.chat_id, "model": args.model}
+        if notebook:
+            chat_kwargs["notebook"] = notebook
+        chat = client.start_chat(**chat_kwargs)
         output = await _run_generation(
             args,
             lambda: chat.edit_prompt(
@@ -558,6 +574,19 @@ async def cmd_research_get(args: argparse.Namespace) -> int:
         await _cleanup(client, args, file_cookies)
 
 
+async def cmd_research_export_notebook(args: argparse.Namespace) -> int:
+    client, file_cookies = await _init_client(args)
+    try:
+        try:
+            url = await client.export_deep_research_to_notebook(args.chat_id, args.notebook)
+        except (ValueError, GeminiError, APIError) as exc:
+            raise SystemExit(str(exc)) from exc
+        print(f"Exported research report to Notebook {args.notebook}: {url}")
+        return 0
+    finally:
+        await _cleanup(client, args, file_cookies)
+
+
 async def cmd_models(args: argparse.Namespace) -> int:
     client, file_cookies = await _init_client(args)
     try:
@@ -585,12 +614,14 @@ async def cmd_list(args: argparse.Namespace) -> int:
     client, file_cookies = await _init_client(args)
     try:
         refresh = getattr(args, "refresh", False)
+        notebook = getattr(args, "notebook", None)
         if getattr(args, "all", False):
-            items = await client.fetch_all_chats(refresh=refresh)
+            items = await client.fetch_all_chats(refresh=refresh, notebook=notebook)
         else:
             items = await client.list_chats(
                 limit=getattr(args, "limit", None),
                 refresh=refresh,
+                notebook=notebook,
             )
         if not items:
             print("No chats found.")
@@ -616,6 +647,8 @@ async def cmd_read(args: argparse.Namespace) -> int:
             print(f"No turns for chat {args.chat_id}")
             return 1
         lines = []
+        if history.notebook:
+            lines.extend((f"Notebook: {history.notebook}", ""))
         for index, turn in enumerate(history.turns, 1):
             lines.extend(
                 (
@@ -726,6 +759,149 @@ async def cmd_inspect(args: argparse.Namespace) -> int:
         await _cleanup(client, args, file_cookies)
 
 
+def _print_notebook(notebook: Notebook) -> None:
+    type_label = "study" if int(notebook.type) == int(NotebookType.STUDY) else "organize"
+    memory = "on" if notebook.memory_enabled else "off"
+    print(f"ID:           {notebook.id}")
+    print(f"Title:        {notebook.title}")
+    print(f"Type:         {type_label}")
+    print(f"Memory:       {memory}")
+    print(f"Emoji:        {notebook.emoji}")
+    print(f"Instructions: {notebook.instructions or ''}")
+    print(f"URL:          {notebook.url}")
+
+
+async def cmd_notebooks_list(args: argparse.Namespace) -> int:
+    client, file_cookies = await _init_client(args)
+    try:
+        notebooks = await client.list_notebooks()
+        if not notebooks:
+            print("No notebooks found.")
+            return 0
+        id_w = max(len("ID"), max(len(item.id) for item in notebooks))
+        title_w = max(len("Title"), max(len(item.title[:50]) for item in notebooks))
+        print(f"{'ID':<{id_w}}  {'Type':<8}  {'Memory':<6}  {'Title':<{title_w}}")
+        print("-" * (id_w + title_w + 22))
+        for item in notebooks:
+            type_label = "study" if int(item.type) == int(NotebookType.STUDY) else "organize"
+            memory = "on" if item.memory_enabled else "off"
+            print(f"{item.id:<{id_w}}  {type_label:<8}  {memory:<6}  {item.title[:50]:<{title_w}}")
+        return 0
+    finally:
+        await _cleanup(client, args, file_cookies)
+
+
+async def cmd_notebooks_get(args: argparse.Namespace) -> int:
+    client, file_cookies = await _init_client(args)
+    try:
+        notebook = await client.get_notebook(args.notebook)
+        if notebook is None:
+            raise SystemExit(f"Notebook {args.notebook} not found.")
+        _print_notebook(notebook)
+        return 0
+    finally:
+        await _cleanup(client, args, file_cookies)
+
+
+async def cmd_notebooks_create(args: argparse.Namespace) -> int:
+    client, file_cookies = await _init_client(args)
+    try:
+        notebook_type = NotebookType.STUDY if args.type == "study" else NotebookType.ORGANIZE
+        notebook = await client.create_notebook(args.title, type=notebook_type)
+        print(f"Created notebook {notebook.id}: {notebook.title}")
+        return 0
+    finally:
+        await _cleanup(client, args, file_cookies)
+
+
+async def cmd_notebooks_update(args: argparse.Namespace) -> int:
+    client, file_cookies = await _init_client(args)
+    try:
+        memory = None
+        if args.memory == "on":
+            memory = True
+        elif args.memory == "off":
+            memory = False
+        notebook = await client.update_notebook(
+            args.notebook,
+            title=args.title,
+            instructions=args.instructions,
+            memory_enabled=memory,
+            emoji=args.emoji,
+        )
+        print(f"Updated notebook {notebook.id}: {notebook.title}")
+        return 0
+    finally:
+        await _cleanup(client, args, file_cookies)
+
+
+async def cmd_notebooks_delete(args: argparse.Namespace) -> int:
+    client, file_cookies = await _init_client(args)
+    try:
+        await client.delete_notebook(args.notebook)
+        print(f"Deleted notebook {args.notebook}")
+        return 0
+    finally:
+        await _cleanup(client, args, file_cookies)
+
+
+async def cmd_notebooks_chats(args: argparse.Namespace) -> int:
+    client, file_cookies = await _init_client(args)
+    try:
+        if args.all:
+            items = await client.fetch_all_chats(refresh=args.refresh, notebook=args.notebook)
+        else:
+            items = await client.list_chats(
+                limit=args.limit, refresh=args.refresh, notebook=args.notebook
+            )
+        if not items:
+            print("No chats found in this notebook.")
+            return 0
+        for chat in items:
+            timestamp = datetime.fromtimestamp(chat.timestamp).strftime("%Y-%m-%d %H:%M")
+            print(f"{chat.cid}  {chat.title}  ({timestamp})")
+        return 0
+    finally:
+        await _cleanup(client, args, file_cookies)
+
+
+async def cmd_notebooks_attach(args: argparse.Namespace) -> int:
+    client, file_cookies = await _init_client(args)
+    try:
+        info = await client.attach_chat_to_notebook(args.chat_id, args.notebook)
+        print(f"Moved chat {args.chat_id} into notebook {info.notebook if info else args.notebook}")
+        return 0
+    finally:
+        await _cleanup(client, args, file_cookies)
+
+
+async def cmd_notebooks_detach(args: argparse.Namespace) -> int:
+    client, file_cookies = await _init_client(args)
+    try:
+        await client.remove_chat_from_notebook(args.chat_id)
+        print(f"Removed chat {args.chat_id} from its notebook")
+        return 0
+    finally:
+        await _cleanup(client, args, file_cookies)
+
+
+async def cmd_notebooks(args: argparse.Namespace) -> int:
+    commands = {
+        "list": cmd_notebooks_list,
+        "get": cmd_notebooks_get,
+        "create": cmd_notebooks_create,
+        "update": cmd_notebooks_update,
+        "delete": cmd_notebooks_delete,
+        "chats": cmd_notebooks_chats,
+        "attach": cmd_notebooks_attach,
+        "detach": cmd_notebooks_detach,
+    }
+    notebook_command = getattr(args, "notebooks_command", None)
+    if isinstance(notebook_command, str) and (command := commands.get(notebook_command)):
+        return await command(args)
+    raise SystemExit("Usage: notebooks {list|get|create|update|delete|chats|attach|detach}")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="CLI for gemini-webapi")
     cookie_group = parser.add_mutually_exclusive_group(required=True)
@@ -787,6 +963,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Run the prompt in Tasks mode with progress",
     )
+    p_ask.add_argument(
+        "--notebook",
+        default=None,
+        help="Run the prompt inside a Notebook (UUID, notebooks/<id>, or URL)",
+    )
 
     p_reply = sub.add_parser("reply", help="Continue chat")
     p_reply.add_argument("chat_id", help="Chat ID (c_...)")
@@ -801,6 +982,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--task-mode",
         action="store_true",
         help="Continue in Tasks mode with progress",
+    )
+    p_reply.add_argument(
+        "--notebook",
+        default=None,
+        help="Notebook to associate with the continuation (auto-detected if omitted)",
     )
 
     p_edit = sub.add_parser("edit", help="Edit a user prompt and regenerate")
@@ -818,6 +1004,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--temporary",
         action="store_true",
         help="Do not save the chat in Gemini history",
+    )
+    p_edit.add_argument(
+        "--notebook",
+        default=None,
+        help="Notebook to associate with the edited chat (auto-detected if omitted)",
     )
 
     p_image_edit = sub.add_parser("image-edit", help="Edit a generated image from a chat")
@@ -871,6 +1062,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Output format (md default, json)",
     )
+    p_research_export = research_sub.add_parser(
+        "export-notebook", help="Export a finished report to a Notebook"
+    )
+    p_research_export.add_argument("chat_id")
+    p_research_export.add_argument("notebook")
 
     p_list = sub.add_parser("list", help="List chats")
     list_group = p_list.add_mutually_exclusive_group()
@@ -890,6 +1086,44 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Reload the newest page from Gemini instead of using the startup cache",
     )
+    p_list.add_argument(
+        "--notebook",
+        default=None,
+        help="List only chats inside this Notebook",
+    )
+
+    p_notebooks = sub.add_parser("notebooks", help="Manage Notebooks")
+    notebooks_sub = p_notebooks.add_subparsers(dest="notebooks_command")
+    notebooks_sub.add_parser("list", help="List Notebooks")
+    p_nb_get = notebooks_sub.add_parser("get", help="Show one Notebook")
+    p_nb_get.add_argument("notebook")
+    p_nb_create = notebooks_sub.add_parser("create", help="Create a Notebook")
+    p_nb_create.add_argument("title")
+    p_nb_create.add_argument(
+        "--type",
+        choices=("organize", "study"),
+        default="organize",
+        help="Notebook mode (default: organize)",
+    )
+    p_nb_update = notebooks_sub.add_parser("update", help="Update Notebook settings")
+    p_nb_update.add_argument("notebook")
+    p_nb_update.add_argument("--title", default=None)
+    p_nb_update.add_argument("--instructions", default=None)
+    p_nb_update.add_argument("--memory", choices=("on", "off"), default=None)
+    p_nb_update.add_argument("--emoji", default=None)
+    p_nb_delete = notebooks_sub.add_parser("delete", help="Delete a Notebook")
+    p_nb_delete.add_argument("notebook")
+    p_nb_chats = notebooks_sub.add_parser("chats", help="List chats in a Notebook")
+    p_nb_chats.add_argument("notebook")
+    nb_chats_group = p_nb_chats.add_mutually_exclusive_group()
+    nb_chats_group.add_argument("--limit", type=_non_negative_int, default=None)
+    nb_chats_group.add_argument("--all", action="store_true")
+    p_nb_chats.add_argument("--refresh", action="store_true")
+    p_nb_attach = notebooks_sub.add_parser("attach", help="Move an existing chat into a Notebook")
+    p_nb_attach.add_argument("chat_id")
+    p_nb_attach.add_argument("notebook")
+    p_nb_detach = notebooks_sub.add_parser("detach", help="Remove a chat from its Notebook")
+    p_nb_detach.add_argument("chat_id")
 
     p_read = sub.add_parser("read", help="Read chat")
     p_read.add_argument("chat_id")
@@ -915,6 +1149,7 @@ async def run(args: argparse.Namespace) -> int:
         "inspect": cmd_inspect,
         "list": cmd_list,
         "models": cmd_models,
+        "notebooks": cmd_notebooks,
         "quota": cmd_quota,
         "read": cmd_read,
         "reply": cmd_reply,
@@ -926,13 +1161,14 @@ async def run(args: argparse.Namespace) -> int:
             "send": cmd_research_send,
             "check": cmd_research_check,
             "get": cmd_research_get,
+            "export-notebook": cmd_research_export_notebook,
         }
         research_command = getattr(args, "research_command", None)
         if isinstance(research_command, str) and (
             command := research_commands.get(research_command)
         ):
             return await command(args)
-        raise SystemExit("Usage: research {send|check|get}")
+        raise SystemExit("Usage: research {send|check|get|export-notebook}")
     if args.command == "tasks":
         tasks_commands = {
             "list": cmd_tasks_list,
@@ -954,7 +1190,7 @@ async def run(args: argparse.Namespace) -> int:
         )
     raise SystemExit(
         "Usage: gemini-webapi {ask|reply|edit|image-edit|research|list|read|"
-        "models|download|inspect|quota|tasks}"
+        "models|download|inspect|quota|tasks|notebooks}"
     )
 
 

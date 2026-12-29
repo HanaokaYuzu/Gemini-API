@@ -29,6 +29,13 @@ from .media import (
 )
 from .chatinfo import ChatInfo
 from .chathistory import ChatTurn, ChatHistory
+from .notebook import (
+    Notebook,
+    NotebookType,
+    normalize_notebook_id,
+    notebook_resource,
+    parse_notebook_entry,
+)
 from .research import DeepResearchDocument, DeepResearchPlan
 from .researchresult import DeepResearchResult
 from .task import (

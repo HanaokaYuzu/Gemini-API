@@ -14,7 +14,6 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
-import hashlib
 import random
 import secrets
 import time
@@ -27,7 +26,7 @@ from typing import Any
 import msgspec
 from curl_cffi.requests import AsyncSession, Response
 
-from gemini_webapi.constants import Headers
+from gemini_webapi.constants import AUTHUSER_HEADER, Headers
 from gemini_webapi.exceptions import (
     APIError,
     AuthError,
@@ -36,6 +35,7 @@ from gemini_webapi.exceptions import (
 from gemini_webapi.types.availablemodel import AvailableModel
 from gemini_webapi.types.media import MediaTool
 from gemini_webapi.types.thinking import thinking_level_field
+from gemini_webapi.utils.authorization import build_sapisidhash_authorization
 from gemini_webapi.utils.error_handling import (
     raise_if_error,
     raise_response_body_error,
@@ -51,7 +51,6 @@ from gemini_webapi.utils.parsing import extract_json_from_response
 from gemini_webapi.utils.protobuf import encode_message, get_path, get_string, parse_message
 from gemini_webapi.utils.urls import with_authuser_query
 
-_ORIGIN = "https://gemini.google.com"
 _PROCESS_SESSION_PATH = "/v1/processSession"
 _CONTEXT_TOKEN_LENGTH = 2600
 _PRINTABLE_WS_TRANSLATE = str.maketrans("", "", "\r\n\t")
@@ -182,38 +181,16 @@ class ProcessSessionClient:
         url = f"{self.process_session_base_url.rstrip('/')}{_PROCESS_SESSION_PATH}"
         return with_authuser_query(url, self.authuser)
 
-    def _cookie(self, name: str) -> str | None:
-        return next(
-            (cookie.value for cookie in self.client.cookies.jar if cookie.name == name), None
-        )
-
     def _authorization(self) -> str:
-        sapisid = self._cookie("SAPISID")
-        if not sapisid:
-            # Guest sessions have no SAPISID; the endpoint accepts them without
-            # an Authorization header.
-            return ""
-
-        timestamp = int(time.time())
         user_identifier = f"{self.obfuscated_gaia_id} " if self.obfuscated_gaia_id else ""
-
-        def digest(value: str) -> str:
-            return hashlib.sha1(
-                f"{user_identifier}{timestamp} {value} {_ORIGIN}".encode()
-            ).hexdigest()
-
-        parts = [f"SAPISIDHASH {timestamp}_{digest(sapisid)}_u"]
-        for cookie_name, label in (
-            ("__Secure-1PAPISID", "SAPISID1PHASH"),
-            ("__Secure-3PAPISID", "SAPISID3PHASH"),
-        ):
-            if value := self._cookie(cookie_name):
-                parts.append(f"{label} {timestamp}_{digest(value)}_u")
-        return " ".join(parts)
+        return build_sapisidhash_authorization(
+            self.client.cookies,
+            user_identifier=user_identifier,
+        )
 
     def _http_headers(self, model_headers: dict[str, str]) -> str:
         headers = {
-            "X-Goog-AuthUser": str(self.authuser),
+            AUTHUSER_HEADER: str(self.authuser),
             "X-Goog-Api-Key": self.api_key or "",
             "X-Server-Token": self.server_token or "",
             **{key: value for key, value in model_headers.items() if key.endswith("-bin")},
@@ -382,6 +359,7 @@ class ProcessSessionClient:
         task_mode: bool = False,
         edit_parent_rid: str = "",
         edit_parent_rcid: str = "",
+        notebook: str = "",
     ) -> bytes:
         context_token = f"!{secrets.token_urlsafe(_CONTEXT_TOKEN_LENGTH)}"
         request_id = self.request_uuid or str(uuid.uuid4()).upper()
@@ -427,6 +405,9 @@ class ProcessSessionClient:
             97: 0,
             99: 1,
         }
+        if notebook:
+            # Attach Notebook context when present.
+            conversation[20] = notebook
         if follow_up is not None:
             conversation[61] = follow_up.card_type
             if follow_up.message_fields is not None:
@@ -634,6 +615,7 @@ class ProcessSessionClient:
         task_mode: bool = False,
         edit_parent_rid: str = "",
         edit_parent_rcid: str = "",
+        notebook: str = "",
         prompt_payload: bytes | None = None,
     ) -> None:
         """Post the context frame first, in the order the web UI uses.
@@ -659,6 +641,7 @@ class ProcessSessionClient:
             task_mode=task_mode,
             edit_parent_rid=edit_parent_rid,
             edit_parent_rcid=edit_parent_rcid,
+            notebook=notebook,
         )
         if prompt_payload is not None:
             await self._post_frames([context, prompt_payload], offset=0, aid=self._last_aid)

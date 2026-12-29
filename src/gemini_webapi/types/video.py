@@ -4,7 +4,7 @@ import mimetypes
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
-from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
+from urllib.parse import urljoin, urlsplit
 
 from curl_cffi import CurlFollow, CurlHttpVersion
 from curl_cffi.requests import AsyncSession
@@ -13,21 +13,11 @@ from pydantic import BaseModel, ConfigDict
 
 from gemini_webapi.constants import BROWSER_TYPE, Headers, format_http_version
 from gemini_webapi.utils import logger
+from gemini_webapi.utils.urls import client_authuser, with_media_query
 
 _MEDIA_POLL_INTERVAL = 8.0
 _MEDIA_POLL_MAX_ATTEMPTS = 16
 _MEDIA_URL_FOLLOW_LIMIT = 5
-
-
-def _with_alr_yes(url: str) -> str:
-    parts = urlsplit(url)
-    query = [
-        (key, value)
-        for key, value in parse_qsl(parts.query, keep_blank_values=True)
-        if key != "alr"
-    ]
-    query.append(("alr", "yes"))
-    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment))
 
 
 class Video(BaseModel):
@@ -125,8 +115,16 @@ class Video(BaseModel):
         self, req_client: AsyncSession, path_obj: Path, filename: str, verbose: bool
     ) -> dict[str, str | None]:
         """Base implementation: simple download."""
+        authuser = client_authuser(getattr(self, "client_ref", None))
         path = await self._download_until_ready(
-            req_client, self.url, path_obj, filename, ".mp4", verbose, label="Video"
+            req_client,
+            self.url,
+            path_obj,
+            filename,
+            ".mp4",
+            verbose,
+            label="Video",
+            authuser=authuser,
         )
         return {"video": path, "video_thumbnail": None}
 
@@ -140,9 +138,10 @@ class Video(BaseModel):
         verbose: bool = False,
         *,
         add_alr: bool = False,
+        authuser: int = 0,
     ) -> str | None:
         """Download a file, returning ``None`` while the media is still generating."""
-        current_url = _with_alr_yes(url) if add_alr else url
+        current_url = with_media_query(url, authuser=authuser, alr=add_alr)
         for _ in range(_MEDIA_URL_FOLLOW_LIMIT):
             response = await req_client.get(current_url, headers=Headers.REFERER.value)
             if verbose:
@@ -194,6 +193,7 @@ class Video(BaseModel):
         *,
         label: str,
         add_alr: bool = False,
+        authuser: int = 0,
     ) -> str:
         last_error: RequestException | None = None
         for attempt in range(_MEDIA_POLL_MAX_ATTEMPTS):
@@ -206,6 +206,7 @@ class Video(BaseModel):
                     default_ext,
                     verbose,
                     add_alr=add_alr,
+                    authuser=authuser,
                 )
             except RequestException as exc:
                 last_error = exc
@@ -255,12 +256,19 @@ class GeneratedVideo(Video):
         self, req_client: AsyncSession, path_obj: Path, filename: str, verbose: bool
     ) -> dict[str, str | None]:
         """Internal method for GeneratedVideo, handling thumbnails and polling."""
+        authuser = client_authuser(self.client_ref)
         thumb_path = None
         if self.thumbnail:
             thumb_base = Path(filename).stem
             try:
                 thumb_path = await self._download_file(
-                    req_client, self.thumbnail, path_obj, thumb_base, ".jpg", verbose
+                    req_client,
+                    self.thumbnail,
+                    path_obj,
+                    thumb_base,
+                    ".jpg",
+                    verbose,
+                    authuser=authuser,
                 )
             except Exception as e:
                 if verbose:
@@ -275,6 +283,7 @@ class GeneratedVideo(Video):
             verbose,
             label="Video",
             add_alr=True,
+            authuser=authuser,
         )
         return {"video": video_path, "video_thumbnail": thumb_path}
 
@@ -412,8 +421,8 @@ class GeneratedMedia(GeneratedVideo):
         results: dict[str, str | None] = dict(downloaded)
         return results
 
-    @staticmethod
     async def _download_with_polling(
+        self,
         req_client: AsyncSession,
         url: str,
         path_obj: Path,
@@ -431,11 +440,12 @@ class GeneratedMedia(GeneratedVideo):
             verbose,
             label=f"Media ({key})",
             add_alr=True,
+            authuser=client_authuser(self.client_ref),
         )
         return key, path
 
-    @staticmethod
     async def _download_thumbnail(
+        self,
         req_client: AsyncSession,
         url: str,
         path_obj: Path,
@@ -444,7 +454,15 @@ class GeneratedMedia(GeneratedVideo):
         key: str,
     ) -> tuple[str, str | None]:
         try:
-            path = await Video._download_file(req_client, url, path_obj, filename, ".jpg", verbose)
+            path = await Video._download_file(
+                req_client,
+                url,
+                path_obj,
+                filename,
+                ".jpg",
+                verbose,
+                authuser=client_authuser(self.client_ref),
+            )
             return key, path
         except Exception as e:
             if verbose:

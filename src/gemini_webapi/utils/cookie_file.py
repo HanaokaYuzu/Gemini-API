@@ -91,7 +91,7 @@ def _parse_netscape_entries(content: str) -> list[_NetscapeEntry]:
             continue
         http_only = line.startswith(_NETSCAPE_HTTPONLY_PREFIX)
         if http_only:
-            line = line[len(_NETSCAPE_HTTPONLY_PREFIX) :]
+            line = line.removeprefix(_NETSCAPE_HTTPONLY_PREFIX)
         elif line.startswith("#"):
             continue
         fields = line.split("\t")

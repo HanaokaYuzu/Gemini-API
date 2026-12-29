@@ -36,6 +36,7 @@ A reverse-engineered asynchronous Python wrapper for the [Google Gemini](https:/
 - **Live Media Tools** - Single-select image, video, music, Canvas, Google Search, Deep Research, and Guided Learning tools with live option controls and Canvas artifacts.
 - **Deep Research** - Full deep research workflow with plan creation, status polling, and result retrieval.
 - **Skills** - Supports managing Gemini's live managed Skills (the replacement for Gems) and mentioning them in chat turns.
+- **Notebooks** - Create/manage Gemini Notebooks, start chats inside a Notebook, attach existing chats, and continue Notebook chats with instructions/memory applied.
 - **Temporary Chats** - Temporary chats and per-turn temporary mode are not saved in Gemini history.
 - **Prompt Editing** - Edit earlier user prompts and regenerate from the selected turn.
 - **Tasks & Schedules** - Tasks mode with live progress events, goals, search, and scheduled Tasks.
@@ -59,6 +60,7 @@ A reverse-engineered asynchronous Python wrapper for the [Google Gemini](https:/
   - [Generate Content with Files](#generate-content-with-files)
   - [Conversations Across Multiple Turns](#conversations-across-multiple-turns)
   - [Continue Previous Conversations](#continue-previous-conversations)
+  - [Notebooks](#notebooks)
   - [Edit a Previous Prompt](#edit-a-previous-prompt)
   - [Read Conversation History](#read-conversation-history)
   - [Delete Previous Conversations from Gemini History](#delete-previous-conversations-from-gemini-history)
@@ -404,6 +406,58 @@ async def main():
 
 asyncio.run(main())
 ```
+
+### Notebooks
+
+Gemini Notebooks group chats, custom instructions, memory and sources. You can create a Notebook, run chats inside it, attach an existing chat, and continue Notebook chats so the Notebook context is applied automatically.
+
+```python
+from gemini_webapi.types import NotebookType
+
+
+async def main():
+    # Create a Notebook (ORGANIZE = 1, STUDY = 3)
+    notebook = await client.create_notebook(
+        "Project Research",
+        type=NotebookType.ORGANIZE,
+    )
+
+    # Update custom instructions / memory (unspecified fields are preserved)
+    notebook = await client.update_notebook(
+        notebook,
+        instructions="Always answer concisely in English.",
+        memory_enabled=True,
+    )
+
+    # Start a new chat inside the Notebook
+    chat = client.start_chat(notebook=notebook)
+    response = await chat.send_message("Summarize this project")
+    print(response.text)
+
+    # Continue or inspect Notebook membership
+    history = await client.read_chat(chat.cid)
+    print(history.notebook)
+
+    # Resume from metadata/cid only: the Notebook is auto-detected on first send
+    resumed = client.start_chat(metadata=chat.metadata)
+    await resumed.send_message("What did I ask first?")
+
+    # Attach an existing normal chat, move it back out again
+    await client.attach_chat_to_notebook("c_abc123", notebook)
+    await client.remove_chat_from_notebook("c_abc123")
+
+    # List Notebooks / chats inside a Notebook
+    notebooks = await client.list_notebooks()
+    notebook_chats = await client.list_chats(refresh=True, notebook=notebook)
+
+    # Delete the Notebook (also deletes its chats and sources everywhere)
+    await client.delete_notebook(notebook)
+
+
+asyncio.run(main())
+```
+
+Notebook arguments accept a `Notebook` object, UUID, `notebooks/<uuid>` resource name, or the Gemini Notebook URL. `ChatInfo` (from `list_chats`) and `ChatHistory` (from `read_chat`) expose a `.notebook` field with the Notebook UUID. Temporary chats cannot be used inside a Notebook. Uploading Notebook sources is not included yet.
 
 ### Read Conversation History
 
@@ -860,6 +914,15 @@ if (doc := output.deep_research_document) and doc.ready:
     print(doc.content)
 ```
 
+A finished report can also be exported into a Notebook as a source, matching the web UI's **Share → Export to Notebook** action:
+
+```python
+url = await client.export_deep_research_to_notebook("c_abc123", notebook)
+print(url)  # https://docs.google.com/document/d/...
+```
+
+The report is uploaded as a Google Doc and attached to the Notebook; `notebook` accepts a `Notebook` object, UUID, resource name, or Notebook URL.
+
 > [!NOTE]
 >
 > Deep research availability depends on your account tier and region.
@@ -1094,6 +1157,19 @@ gemini-webapi --cookies-json cookies.json tasks schedule-pause SCHEDULE_ID
 gemini-webapi --cookies-json cookies.json tasks schedule-resume SCHEDULE_ID
 gemini-webapi --cookies-json cookies.json tasks schedule-delete SCHEDULE_ID
 
+# Notebooks
+gemini-webapi --cookies-json cookies.json notebooks list
+gemini-webapi --cookies-json cookies.json notebooks create "Project Research" --type organize
+gemini-webapi --cookies-json cookies.json notebooks get NOTEBOOK_ID
+gemini-webapi --cookies-json cookies.json notebooks update NOTEBOOK_ID --instructions "Be concise" --memory off
+gemini-webapi --cookies-json cookies.json notebooks chats NOTEBOOK_ID --limit 20
+gemini-webapi --cookies-json cookies.json notebooks attach c_abc123 NOTEBOOK_ID
+gemini-webapi --cookies-json cookies.json notebooks detach c_abc123
+gemini-webapi --cookies-json cookies.json notebooks delete NOTEBOOK_ID
+gemini-webapi --cookies-json cookies.json ask --notebook NOTEBOOK_ID "Summarize this project"
+gemini-webapi --cookies-json cookies.json reply --notebook NOTEBOOK_ID c_abc123 "Continue"
+gemini-webapi --cookies-json cookies.json list --notebook NOTEBOOK_ID
+
 # Account diagnostics (status, abuse markers, extra feature quota, available models)
 gemini-webapi --cookies-json cookies.json inspect
 ```
@@ -1117,6 +1193,9 @@ gemini-webapi --cookies-json cookies.json research get c_abc123
 # 4. Save result to a file (markdown or JSON)
 gemini-webapi --cookies-json cookies.json research get c_abc123 --output report.md
 gemini-webapi --cookies-json cookies.json research get c_abc123 --output report.json --format json
+
+# 5. Export the finished report into a Notebook as a source
+gemini-webapi --cookies-json cookies.json research export-notebook c_abc123 NOTEBOOK_ID
 ```
 
 ## References

@@ -40,7 +40,7 @@ def get_delta_by_fp_len(new_raw: str, last_sent_clean: str, is_final: bool) -> t
     new_c = new_raw if is_final else get_clean_text(new_raw)
 
     if new_c.startswith(last_sent_clean):
-        return new_c[len(last_sent_clean) :], new_c
+        return new_c.removeprefix(last_sent_clean), new_c
 
     # Find the matching suffix to handle differences gracefully
     search_len = min(3000, max(1000, len(last_sent_clean)))
@@ -254,7 +254,7 @@ class StreamingFrameParser:
             return
 
         if self.buffer.startswith(_XSSI_PREFIX):
-            self.buffer = self.buffer[len(_XSSI_PREFIX) :].lstrip()
+            self.buffer = self.buffer.removeprefix(_XSSI_PREFIX).lstrip()
 
         self.prefix_checked = True
 

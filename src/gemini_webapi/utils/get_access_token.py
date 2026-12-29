@@ -75,6 +75,7 @@ class InitPayload(NamedTuple):
     process_session_base_url: str | None
     upload_base_url: str | None
     rotation_settings: RotationSettings | None
+    drive_api_key: str | None
 
 
 class InitSession(NamedTuple):
@@ -112,6 +113,8 @@ class InitSession(NamedTuple):
         Upload base URL from the init page configuration.
     rotation_settings: `RotationSettings | None`
         Cookie rotation page URL and parameters from the init page config.
+    drive_api_key: `str | None`
+        Google Drive browser API key from the init page configuration.
 
     """
 
@@ -133,6 +136,7 @@ class InitSession(NamedTuple):
     cookie_source: str
     base_psid: str | None
     cache_key: str | None
+    drive_api_key: str | None = None
 
 
 _DOMAIN_NAME = "google.com"
@@ -154,6 +158,7 @@ _LANGUAGE_RE = re.compile(r'"TuX5cc":\s*"((?:[^"\\]|\\.)*)"')
 _PUSH_ID_RE = re.compile(r'"qKIAYe":\s*"((?:[^"\\]|\\.)*)"')
 _SERVER_TOKEN_RE = re.compile(r'"PI9WOb":\s*"((?:[^"\\]|\\.)*)"')
 _API_KEY_RE = re.compile(r'"d2zJAe":\s*"((?:[^"\\]|\\.)*)"')
+_DRIVE_API_KEY_RE = re.compile(r'\\?"ypY7lb\\?"\s*:\s*\\?"((?:[^"\\]|\\.)+?)\\?"')
 _CLIENT_PCTX_RE = re.compile(r'\\?"Ylro7b\\?"\s*:\s*\\?"((?:[^"\\]|\\.)+?)\\?"')
 _SKILL_PUSH_ID_RE = re.compile(r'\\?"45785737\\?"\s*:\s*\\?"(feeds/(?:[^"\\]|\\.)+?)\\?"')
 _SKILL_PUSH_FLAG_RE = re.compile(r'\\?"45785736\\?"\s*:\s*(true|false)')
@@ -207,8 +212,8 @@ def _jar_set(
         host = str(domain or "").strip()
         if not host or host.lstrip(".").lower() == _DOMAIN_NAME:
             host = "accounts.google.com"
-        elif host.startswith("."):
-            host = host[1:]
+        else:
+            host = host.removeprefix(".")
         jar.jar.set_cookie(
             Cookie(
                 version=0,
@@ -448,6 +453,7 @@ def _extract_payload(response: Response) -> InitPayload | None:
     push_id = _PUSH_ID_RE.search(text)
     server_token = _SERVER_TOKEN_RE.search(text)
     api_key = _API_KEY_RE.search(text)
+    drive_api_key = _DRIVE_API_KEY_RE.search(text)
     client_pctx = _CLIENT_PCTX_RE.search(text)
     skill_push_id = _SKILL_PUSH_ID_RE.search(text)
     skill_push_flag = _SKILL_PUSH_FLAG_RE.search(text)
@@ -488,6 +494,7 @@ def _extract_payload(response: Response) -> InitPayload | None:
         process_session_base_url=process_session_base,
         upload_base_url=_unescape_value(upload_base.group(1)) if upload_base else None,
         rotation_settings=rotation_settings,
+        drive_api_key=(_unescape_value(drive_api_key.group(1)) if drive_api_key else None),
     )
 
 

@@ -169,7 +169,7 @@ class SkillMixin:
         async def _batch_execute(
             self,
             payloads: list[RPCData],
-            source_path: str = "/app",
+            source_path: str | None = None,
             close_on_error: bool = True,
             **kwargs,
         ) -> "Response": ...
@@ -280,7 +280,10 @@ class SkillMixin:
                 response=start,
             )
         finalize = await self._live_client.post(
-            _validated_skill_upload_url(upload_url),
+            with_authuser_query(
+                _validated_skill_upload_url(upload_url),
+                self.authuser,
+            ),
             headers={
                 **self._skill_upload_headers(),
                 "Content-Type": _SKILL_ARCHIVE_CONTENT_TYPE,

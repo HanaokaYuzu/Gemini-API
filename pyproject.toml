@@ -18,7 +18,7 @@ classifiers = [
 ]
 requires-python = ">=3.11"
 dependencies = [
-  "curl-cffi>=0.17.1",
+  "curl-cffi>=0.18.0",
   "loguru>=0.8.0",
   "msgspec>=0.23.0",
   "pydantic>=2.14.4",
@@ -27,7 +27,7 @@ dynamic = ["version"]
 
 [project.optional-dependencies]
 browser = ["browser-cookie3"]
-dev = ["pyright", "ruff", "ty"]
+dev = ["pyright", "pytest", "ruff", "ty"]
 
 [project.scripts]
 gemini-webapi = "gemini_webapi.cli:main"
@@ -85,3 +85,6 @@ indent-style = "space"
 
 [tool.pyright]
 typeCheckingMode = "standard"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

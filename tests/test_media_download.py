@@ -547,6 +547,50 @@ class TestGeneratedVideoDownload(unittest.IsolatedAsyncioTestCase):
             assert session.get.await_count == 2
             sleep.assert_awaited_once_with(8.0)
 
+    async def test_generated_video_scopes_authuser_on_video_and_thumbnail(self):
+        thumb = MagicMock()
+        thumb.status_code = 200
+        thumb.headers = {"content-type": "image/jpeg"}
+        thumb.content = b"thumb"
+        ready = MagicMock()
+        ready.status_code = 200
+        ready.headers = {"content-type": "video/mp4"}
+        ready.content = b"video"
+        session = MagicMock(spec=AsyncSession)
+        session.get = AsyncMock(side_effect=[thumb, ready])
+
+        with tempfile.TemporaryDirectory() as directory:
+            video = GeneratedVideo(
+                url="https://example.test/video",
+                thumbnail="https://example.test/thumb.jpg",
+                client_ref=SimpleNamespace(authuser=2),
+            )
+            await video.save(path=directory, filename="clip.mp4", client=session)
+
+        assert [call.args[0] for call in session.get.await_args_list] == [
+            "https://example.test/thumb.jpg?authuser=2",
+            "https://example.test/video?authuser=2&alr=yes",
+        ]
+
+    async def test_generated_gif_scopes_authuser(self):
+        ready = MagicMock()
+        ready.status_code = 200
+        ready.headers = {"content-type": "image/gif"}
+        ready.content = b"gif"
+        session = MagicMock(spec=AsyncSession)
+        session.get = AsyncMock(return_value=ready)
+        from gemini_webapi.types.image import GeneratedGif
+
+        with tempfile.TemporaryDirectory() as directory:
+            gif = GeneratedGif(
+                url="https://example.test/animated.gif",
+                client_ref=SimpleNamespace(authuser=2),
+            )
+            await gif.save(path=directory, filename="anim.gif", client=session)
+
+        assert session.get.await_args is not None
+        assert session.get.await_args.args[0] == ("https://example.test/animated.gif?authuser=2")
+
     async def test_polling_stops_after_max_attempts(self):
         pending = MagicMock()
         pending.status_code = 206
