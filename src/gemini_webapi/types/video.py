@@ -8,7 +8,7 @@ from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 from curl_cffi import CurlFollow, CurlHttpVersion
 from curl_cffi.requests import AsyncSession
-from curl_cffi.requests.exceptions import HTTPError
+from curl_cffi.requests.exceptions import HTTPError, RequestException
 from pydantic import BaseModel, ConfigDict
 
 from gemini_webapi.constants import BROWSER_TYPE, Headers, format_http_version
@@ -195,16 +195,25 @@ class Video(BaseModel):
         label: str,
         add_alr: bool = False,
     ) -> str:
+        last_error: RequestException | None = None
         for attempt in range(_MEDIA_POLL_MAX_ATTEMPTS):
-            path = await Video._download_file(
-                req_client,
-                url,
-                path_obj,
-                filename,
-                default_ext,
-                verbose,
-                add_alr=add_alr,
-            )
+            try:
+                path = await Video._download_file(
+                    req_client,
+                    url,
+                    path_obj,
+                    filename,
+                    default_ext,
+                    verbose,
+                    add_alr=add_alr,
+                )
+            except RequestException as exc:
+                last_error = exc
+                path = None
+                if verbose:
+                    logger.info(f"{label} download failed: {last_error}")
+            else:
+                last_error = None
             if path is not None:
                 return path
             if attempt + 1 >= _MEDIA_POLL_MAX_ATTEMPTS:
@@ -212,7 +221,9 @@ class Video(BaseModel):
             if verbose:
                 logger.info(f"{label} still generating, retrying in {_MEDIA_POLL_INTERVAL:g}s...")
             await asyncio.sleep(_MEDIA_POLL_INTERVAL)
-        raise HTTPError(f"{label} was not ready after {_MEDIA_POLL_MAX_ATTEMPTS} attempts.")
+        raise HTTPError(
+            f"{label} was not ready after {_MEDIA_POLL_MAX_ATTEMPTS} attempts."
+        ) from last_error
 
 
 class GeneratedVideo(Video):

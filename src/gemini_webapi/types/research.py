@@ -1,6 +1,12 @@
+from pathlib import Path
+
 from pydantic import BaseModel
 
+from gemini_webapi.utils.atomic import atomic_write_bytes
+
 from .citation import Citation
+
+_EXPORT_FORMATS = {"md", "json"}
 
 
 class DeepResearchPlan(BaseModel):
@@ -79,3 +85,41 @@ class DeepResearchDocument(BaseModel):
             for source in self.sources
         )
         return "\n".join(lines) + "\n"
+
+    def export_text(self, format: str = "md") -> str:
+        """Render the report as ``md`` or ``json``."""
+        if not self.ready:
+            raise ValueError("Deep research document is not ready.")
+        fmt = format.strip().lower().lstrip(".")
+        if fmt == "md":
+            text = self.markdown
+        elif fmt == "json":
+            text = self.model_dump_json(indent=2)
+        else:
+            raise ValueError("format must be one of: md, json")
+        return text if text.endswith("\n") else f"{text}\n"
+
+    def export(self, path: str | Path, format: str | None = None) -> str:
+        """Write the report to file ``path``; format is inferred from the suffix if omitted."""
+        if not self.ready:
+            raise ValueError("Deep research document is not ready.")
+        destination = Path(path)
+        if destination.is_dir() or str(path).endswith(("/", "\\")):
+            raise ValueError("Export path must be a file path, not a directory.")
+        suffix = destination.suffix.lower().lstrip(".")
+        if format is not None:
+            fmt = format.strip().lower().lstrip(".")
+            if fmt not in _EXPORT_FORMATS:
+                raise ValueError("format must be one of: md, json")
+            if suffix and suffix != fmt:
+                raise ValueError(
+                    f"Output extension {destination.suffix!r} does not match format {fmt!r}."
+                )
+        else:
+            fmt = suffix or "md"
+            if fmt not in _EXPORT_FORMATS:
+                raise ValueError("format must be one of: md, json")
+        if not destination.suffix:
+            destination = destination.with_suffix(f".{fmt}")
+        atomic_write_bytes(destination, self.export_text(fmt).encode("utf-8"))
+        return str(destination.resolve())

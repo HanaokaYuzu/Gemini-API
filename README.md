@@ -844,8 +844,13 @@ print(doc.title)  # 'SQLite vs DuckDB for Analytics'
 print(doc.content)  # markdown report: headings, tables, links, [cite: N] markers
 print(doc.sources)  # the web sources those [cite: N] markers resolve to
 
-Path("report.md").write_text(doc.markdown, encoding="utf-8")  # body + numbered source list
+doc.export("report.md")  # body + numbered source list
+doc.export("report.json")  # structured id, title, content, sources
 ```
+
+`export()` supports `md` and `json`. The format is inferred from the file suffix or
+can be passed explicitly with `format=`. A path without a suffix gets the format's
+extension. `result.export(...)` is a convenience wrapper around the finished document.
 
 The same document is available on any deep research turn as `output.deep_research_document`, so a report can be recovered later from the chat alone:
 
@@ -865,8 +870,6 @@ if (doc := output.deep_research_document) and doc.ready:
 async def main():
     result = await client.deep_research(
         "Compare the top 3 cloud providers and their AI offerings",
-        poll_interval=10.0,
-        timeout=600.0,
     )
     print(f"Done: {result.done}")
     print(result.text)
@@ -879,7 +882,7 @@ Both turns run in a single chat session. Pass `model` to choose one, or `chat` t
 
 > [!TIP]
 >
-> Reports commonly take 5-10 minutes, and longer for broad topics. Raise `timeout` past the 600 second default if `result.done` comes back `False`.
+> Reports commonly take 5-10 minutes, and longer for broad topics. Polling continues while Gemini still reports the research as running, even past `timeout`; the timeout only bounds retries after server activity can no longer be confirmed. It defaults to the client's `timeout` value (450 seconds), and polling defaults to 15 seconds per check to match the live web.
 
 **Step-by-step workflow** for more control, including reviewing the plan before committing to it:
 
@@ -907,8 +910,6 @@ async def main():
     # Step 4: Poll for completion
     result = await client.wait_for_deep_research(
         plan,
-        poll_interval=10.0,
-        timeout=600.0,
     )
 
     print(result.text)
@@ -1113,8 +1114,9 @@ gemini-webapi --cookies-json cookies.json research check c_abc123
 # 3. Fetch the full markdown report
 gemini-webapi --cookies-json cookies.json research get c_abc123
 
-# 4. Save result to a file
+# 4. Save result to a file (markdown or JSON)
 gemini-webapi --cookies-json cookies.json research get c_abc123 --output report.md
+gemini-webapi --cookies-json cookies.json research get c_abc123 --output report.json --format json
 ```
 
 ## References

@@ -2360,8 +2360,12 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                     candidate_data = event.candidate
                     deep_research_plan = None
                     deep_research_document = None
+                    completion_status: int | None = None
                     strip_partial_tag = not event.done
                     if candidate_data:
+                        raw_status = get_nested_value(candidate_data, [8, 0])
+                        if isinstance(raw_status, int) and not isinstance(raw_status, bool):
+                            completion_status = raw_status
                         candidate_rcid = get_nested_value(candidate_data, [0], "")
                         if isinstance(candidate_rcid, str) and candidate_rcid:
                             rcid = candidate_rcid
@@ -2398,6 +2402,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                         if doc_data := extract_deep_research_document(candidate_data):
                             deep_research_document = DeepResearchDocument(**doc_data)
                     else:
+                        completion_status = 2 if event.done else None
                         text, follow_ups = parse_follow_ups(
                             event.text,
                             strip_partial_tag=strip_partial_tag,
@@ -2513,6 +2518,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                                 deep_research_plan=deep_research_plan,
                                 deep_research_document=deep_research_document,
                                 task_progress=task_progress,
+                                completion_status=completion_status,
                             )
                         ],
                     )
@@ -3316,9 +3322,10 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
         ):
             url = get_nested_value(gen_img_data, [0, 3, 3])
             if url:
-                image_id = extract_generated_image_id(get_nested_value(gen_img_data, [1]))
-                if not image_id:
-                    image_id = f"http://googleusercontent.com/image_generation_content/{img_idx}"
+                image_id = (
+                    extract_generated_image_id(get_nested_value(gen_img_data, [1]))
+                    or f"http://googleusercontent.com/image_generation_content/{img_idx}"
+                )
 
                 generated_images.append(
                     GeneratedImage(
@@ -3600,25 +3607,43 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
         new_cid = get_nested_value(data, [8], image.cid) if data is not None else image.cid
         new_rid = get_nested_value(data, [3], image.rid) if data is not None else image.rid
         new_rcid = get_nested_value(data, [7], "") if data is not None else ""
+        url = None
+        raw_image_data = None
+        if data is not None:
+            url = get_nested_value(data, [0, 0, 0, 3, 3])
+            if url:
+                raw_image_data = get_nested_value(data, [0, 0])
+            else:
+                url = get_nested_value(data, [0, 0, 0, 0, 3, 3])
+                if url:
+                    raw_image_data = get_nested_value(data, [0, 0, 0])
         try:
             history = await self.read_chat(new_cid, limit=5)
             if history and history.turns:
                 for turn in history.turns:
-                    if turn.role == "model" and turn.model_output and turn.model_output.images:
-                        return turn.model_output
+                    if turn.role != "model" or not turn.model_output:
+                        continue
+                    output = turn.model_output
+                    candidate = output.candidates[output.chosen]
+                    for generated in candidate.generated_images:
+                        if url:
+                            if generated.url == url:
+                                return output
+                        elif new_rcid and generated.rcid == new_rcid and generated.cid == new_cid:
+                            return output
         except Exception as exc:
             logger.debug(f"edit_image read_chat refresh failed: {exc}")
-        url = None
-        if data is not None:
-            url = get_nested_value(data, [0, 0, 0, 3, 3]) or get_nested_value(
-                data, [0, 0, 0, 0, 3, 3]
-            )
         if not url:
             raise APIError("Image edit completed but no edited image was returned.")
+        alt = (
+            get_nested_value(raw_image_data, [0, 3, 2], "")
+            if isinstance(raw_image_data, list)
+            else ""
+        )
         edited = GeneratedImage(
             url=url,
             title="[Generated Image]",
-            alt="",
+            alt=alt if isinstance(alt, str) else "",
             proxy=self.proxy,
             client=self.client,
             client_ref=self,
@@ -3626,7 +3651,12 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
             rid=new_rid,
             rcid=new_rcid,
             image_id=image.image_id,
+            raw_generation_data=raw_image_data,
+            raw_generation_index=0,
         )
+        # EditImage updates the image artifact synchronously and its response
+        # carries no candidate completion status field, so the synthetic candidate
+        # leaves completion_status unset.
         return ModelOutput(
             metadata=[new_cid, new_rid],
             candidates=[

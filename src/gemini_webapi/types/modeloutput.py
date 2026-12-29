@@ -92,3 +92,8 @@ class ModelOutput(BaseModel):
     def task_progress(self) -> TaskProgress | None:
         """Task progress events when this answer came from Tasks mode."""
         return self.candidates[self.chosen].task_progress
+
+    @property
+    def completion_status(self) -> int | None:
+        """Raw completion status of the chosen candidate (`1` running, `2` finished)."""
+        return self.candidates[self.chosen].completion_status

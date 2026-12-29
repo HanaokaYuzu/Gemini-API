@@ -568,5 +568,87 @@ class TestCLINewCommands(unittest.IsolatedAsyncioTestCase):
         assert "No task goals found." in out.getvalue()
 
 
+class TestCLIResearchExport(unittest.IsolatedAsyncioTestCase):
+    async def test_research_get_exports_selected_format(self):
+        from gemini_webapi.cli import cmd_research_get
+        from gemini_webapi.types import Citation, DeepResearchDocument
+
+        document = DeepResearchDocument(
+            id="doc_1",
+            title="Report title",
+            content="# Report\n\nBody.",
+            sources=[Citation(id=1, title="Source", url="https://example.com")],
+        )
+        client = MagicMock()
+        client.close = AsyncMock()
+        client.fetch_deep_research_document = AsyncMock(return_value=document)
+
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "report.json"
+            args = build_parser().parse_args(
+                [
+                    "--cookies-json",
+                    "unused.json",
+                    "--no-persist",
+                    "research",
+                    "get",
+                    "c_abc",
+                    "--output",
+                    str(output),
+                    "--format",
+                    "json",
+                ]
+            )
+            with (
+                patch(
+                    "gemini_webapi.cli._init_client",
+                    AsyncMock(return_value=(client, {})),
+                ),
+                contextlib.redirect_stdout(io.StringIO()) as out,
+            ):
+                result = await cmd_research_get(args)
+
+            assert result == 0
+            assert output.exists()
+            assert json.loads(output.read_text(encoding="utf-8"))["id"] == "doc_1"
+            assert "Saved research result to" in out.getvalue()
+            client.close.assert_awaited_once()
+
+    async def test_research_get_infers_format_from_output_suffix(self):
+        from gemini_webapi.cli import cmd_research_get
+        from gemini_webapi.types import DeepResearchDocument
+
+        document = DeepResearchDocument(
+            id="doc_1",
+            title="Report title",
+            content="# Report\n\nBody with **bold**.",
+        )
+        client = MagicMock()
+        client.close = AsyncMock()
+        client.fetch_deep_research_document = AsyncMock(return_value=document)
+
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "report.json"
+            args = build_parser().parse_args(
+                [
+                    "--cookies-json",
+                    "unused.json",
+                    "--no-persist",
+                    "research",
+                    "get",
+                    "c_abc",
+                    "--output",
+                    str(output),
+                ]
+            )
+            with patch(
+                "gemini_webapi.cli._init_client",
+                AsyncMock(return_value=(client, {})),
+            ):
+                assert await cmd_research_get(args) == 0
+            text = output.read_text(encoding="utf-8")
+            assert json.loads(text)["id"] == "doc_1"
+
+
 if __name__ == "__main__":
     unittest.main()

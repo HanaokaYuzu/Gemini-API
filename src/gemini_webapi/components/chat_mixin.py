@@ -59,8 +59,7 @@ def _enrich_generated_images(generated_images: list[Any], conv_turn: Any) -> Non
         return
     by_id: dict[str, list[Any]] = {}
     for entry in entries:
-        image_id = extract_generated_image_id(get_nested_value(entry, [1]))
-        if image_id:
+        if image_id := extract_generated_image_id(get_nested_value(entry, [1])):
             by_id[image_id] = entry
     for image in generated_images:
         image_id = getattr(image, "image_id", "")
@@ -520,6 +519,12 @@ class ChatMixin:
                                 deep_research_plan=plan,
                                 deep_research_document=document,
                                 task_progress=task_progress,
+                                completion_status=(
+                                    completion_status
+                                    if isinstance(completion_status, int)
+                                    and not isinstance(completion_status, bool)
+                                    else None
+                                ),
                             )
                         )
                     if output_candidates:

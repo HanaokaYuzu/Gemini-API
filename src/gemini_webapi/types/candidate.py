@@ -39,6 +39,9 @@ class Candidate(BaseModel):
         Inline report document attached by a deep research turn, if any.
     follow_ups: `list[FollowUpSuggestion]`, optional
         Follow-up and elicitation suggestions parsed from the reply, if any.
+    completion_status: `int`, optional
+        Raw completion status published by Gemini for this candidate (`1` in progress,
+        `2` finished), when reported by the server.
 
     """
 
@@ -57,6 +60,7 @@ class Candidate(BaseModel):
     deep_research_plan: DeepResearchPlan | None = None
     deep_research_document: DeepResearchDocument | None = None
     task_progress: TaskProgress | None = None
+    completion_status: int | None = None
 
     def __str__(self) -> str:
         return shorten(self.text, width=100)

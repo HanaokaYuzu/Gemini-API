@@ -1,13 +1,18 @@
 """Offline tests for generated video/media download polling."""
 
+import json
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from curl_cffi.requests import AsyncSession
 from curl_cffi.requests.exceptions import HTTPError
 
+from gemini_webapi import GeminiClient
+from gemini_webapi.exceptions import APIError
+from gemini_webapi.types import Candidate, ModelOutput
 from gemini_webapi.types.image import GeneratedImage
 from gemini_webapi.types.video import GeneratedVideo
 
@@ -263,6 +268,210 @@ class TestGeneratedImageDownload(unittest.IsolatedAsyncioTestCase):
         assert image.url == original_url
 
 
+class TestEditImageFallback(unittest.IsolatedAsyncioTestCase):
+    def _edit_response(
+        self, *, url: str | None = "https://lh3.googleusercontent.com/edited"
+    ) -> MagicMock:
+        image_data = [
+            None,
+            None,
+            None,
+            [
+                None,
+                1,
+                "edited.png",
+                url,
+                None,
+                "token",
+                None,
+                None,
+                None,
+                [1798530024, 904837452],
+                None,
+                "image/png",
+                None,
+                None,
+                None,
+                [1024, 1024, 454194],
+            ],
+        ]
+        data = [
+            [[image_data, None, None, [24, "edit prompt"]]],
+            None,
+            None,
+            "r_new",
+            "im_new",
+            None,
+            None,
+            "rc_new",
+            "c_new",
+        ]
+        response = MagicMock()
+        response.text = json.dumps([["wrb.fr", "D3d6bb", json.dumps(data)]])
+        return response
+
+    def _source_image(self) -> GeneratedImage:
+        return GeneratedImage(
+            url="https://lh3.googleusercontent.com/original",
+            cid="c_old",
+            rid="r_old",
+            rcid="rc_old",
+            image_id="http://googleusercontent.com/image_generation_content/0",
+        )
+
+    async def test_falls_back_to_rpc_image_when_history_has_no_image(self):
+        client = GeminiClient()
+        client._batch_execute = AsyncMock(return_value=self._edit_response())
+        client.read_chat = AsyncMock(return_value=None)
+
+        result = await client.edit_image("Change color to blue", self._source_image())
+
+        assert result.metadata == ["c_new", "r_new"]
+        candidate = result.candidates[0]
+        assert candidate.completion_status is None
+        assert len(candidate.generated_images) == 1
+        edited = candidate.generated_images[0]
+        assert edited.url == "https://lh3.googleusercontent.com/edited"
+        assert edited.alt == "edited.png"
+        assert edited.cid == "c_new"
+        assert edited.rid == "r_new"
+        assert edited.rcid == "rc_new"
+        assert edited.raw_generation_data is not None
+
+    async def test_history_with_stale_old_image_falls_back_to_rpc_image(self):
+        client = GeminiClient()
+        client._batch_execute = AsyncMock(return_value=self._edit_response())
+        old_image = self._source_image()
+        old_output = ModelOutput(
+            metadata=["c_old", "r_old"],
+            candidates=[Candidate(rcid="rc_old", text="", generated_images=[old_image])],
+        )
+        client.read_chat = AsyncMock(
+            return_value=SimpleNamespace(
+                turns=[SimpleNamespace(role="model", model_output=old_output)]
+            )
+        )
+
+        result = await client.edit_image("Change color to blue", self._source_image())
+
+        assert result.metadata == ["c_new", "r_new"]
+        edited = result.candidates[0].generated_images[0]
+        assert edited.url == "https://lh3.googleusercontent.com/edited"
+        assert edited.url != old_image.url
+
+    async def test_history_with_matching_ids_but_stale_url_falls_back_to_rpc_image(self):
+        client = GeminiClient()
+        client._batch_execute = AsyncMock(return_value=self._edit_response())
+        stale_image = GeneratedImage(
+            url="https://lh3.googleusercontent.com/stale-same-turn",
+            cid="c_new",
+            rid="r_new",
+            rcid="rc_new",
+        )
+        stale_output = ModelOutput(
+            metadata=["c_new", "r_new"],
+            candidates=[
+                Candidate(
+                    rcid="rc_new",
+                    text="",
+                    generated_images=[stale_image],
+                    completion_status=2,
+                )
+            ],
+        )
+        client.read_chat = AsyncMock(
+            return_value=SimpleNamespace(
+                turns=[SimpleNamespace(role="model", model_output=stale_output)]
+            )
+        )
+
+        result = await client.edit_image("Change color to blue", self._source_image())
+
+        edited = result.candidates[0].generated_images[0]
+        assert edited.url == "https://lh3.googleusercontent.com/edited"
+        assert result.completion_status is None
+
+    async def test_history_with_matching_edited_image_returns_history_output(self):
+        client = GeminiClient()
+        client._batch_execute = AsyncMock(return_value=self._edit_response())
+        edited = GeneratedImage(
+            url="https://lh3.googleusercontent.com/edited",
+            cid="c_new",
+            rid="r_new",
+            rcid="rc_new",
+        )
+        history_output = ModelOutput(
+            metadata=["c_new", "r_new"],
+            candidates=[
+                Candidate(
+                    rcid="rc_new",
+                    text="",
+                    generated_images=[edited],
+                    completion_status=2,
+                )
+            ],
+        )
+        client.read_chat = AsyncMock(
+            return_value=SimpleNamespace(
+                turns=[SimpleNamespace(role="model", model_output=history_output)]
+            )
+        )
+
+        result = await client.edit_image("Change color to blue", self._source_image())
+
+        assert result is history_output
+        assert result.completion_status == 2
+
+    async def test_accepts_alternate_nested_edit_image_response_shape(self):
+        image_data = [
+            None,
+            None,
+            None,
+            [
+                None,
+                1,
+                "edited.png",
+                "https://lh3.googleusercontent.com/alt-edited",
+                None,
+                "token",
+            ],
+        ]
+        data = [
+            [[[image_data]]],
+            None,
+            None,
+            "r_new",
+            "im_new",
+            None,
+            None,
+            "rc_new",
+            "c_new",
+        ]
+        response = MagicMock()
+        response.text = json.dumps([["wrb.fr", "D3d6bb", json.dumps(data)]])
+        client = GeminiClient()
+        client._batch_execute = AsyncMock(return_value=response)
+        client.read_chat = AsyncMock(return_value=None)
+
+        result = await client.edit_image("Change color to blue", self._source_image())
+
+        edited = result.candidates[0].generated_images[0]
+        assert edited.url == "https://lh3.googleusercontent.com/alt-edited"
+        assert edited.alt == "edited.png"
+
+    async def test_raises_when_edit_response_has_no_image_url(self):
+        client = GeminiClient()
+        client._batch_execute = AsyncMock(return_value=self._edit_response(url=None))
+        client.read_chat = AsyncMock(return_value=None)
+
+        raised = False
+        try:
+            await client.edit_image("Change color to blue", self._source_image())
+        except APIError:
+            raised = True
+        assert raised
+
+
 class TestGeneratedVideoDownload(unittest.IsolatedAsyncioTestCase):
     async def test_polls_206_until_ready(self):
         pending = MagicMock()
@@ -314,6 +523,29 @@ class TestGeneratedVideoDownload(unittest.IsolatedAsyncioTestCase):
                 "https://example.test/video?foo=bar&alr=yes",
                 "https://cdn.example.test/video.mp4",
             ]
+
+    async def test_retries_transient_download_error(self):
+        ready = MagicMock()
+        ready.status_code = 200
+        ready.headers = {"content-type": "video/mp4"}
+        ready.content = b"video-after-error"
+        session = MagicMock(spec=AsyncSession)
+        session.get = AsyncMock(side_effect=[HTTPError("temporary failure"), ready])
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch("gemini_webapi.types.video.asyncio.sleep", AsyncMock()) as sleep,
+        ):
+            result = await GeneratedVideo(url="https://example.test/video").save(
+                path=directory,
+                filename="clip.mp4",
+                client=session,
+            )
+
+            saved = Path(str(result["video"]))
+            assert saved.read_bytes() == b"video-after-error"
+            assert session.get.await_count == 2
+            sleep.assert_awaited_once_with(8.0)
 
     async def test_polling_stops_after_max_attempts(self):
         pending = MagicMock()

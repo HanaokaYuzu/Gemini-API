@@ -529,15 +529,30 @@ async def cmd_research_get(args: argparse.Namespace) -> int:
     client, file_cookies = await _init_client(args)
     try:
         cid = args.chat_id
+        output = getattr(args, "output", None)
+        requested_format = getattr(args, "format", None)
         document = await client.fetch_deep_research_document(cid)
         if document is not None:
-            text = document.markdown
-        else:
-            latest = await client.fetch_latest_chat_response(cid)
-            if latest is None:
-                raise SystemExit(f"No response for chat {cid}. Research may still run.")
-            text = latest.text or ""
-        _write_or_print(text, getattr(args, "output", None), "Saved research result")
+            try:
+                if output:
+                    saved = document.export(output, format=requested_format)
+                    print(f"Saved research result to {saved}")
+                else:
+                    print(document.export_text(requested_format or "md"), end="")
+            except ValueError as exc:
+                raise SystemExit(str(exc)) from exc
+            return 0
+
+        if requested_format is not None and requested_format != "md":
+            raise SystemExit(
+                f"No finished deep research document available to export as {requested_format}."
+            )
+        if output and Path(output).suffix.lower() == ".json":
+            raise SystemExit("No finished deep research document available to export as json.")
+        latest = await client.fetch_latest_chat_response(cid)
+        if latest is None:
+            raise SystemExit(f"No response for chat {cid}. Research may still run.")
+        _write_or_print(latest.text or "", output, "Saved research result")
         return 0
     finally:
         await _cleanup(client, args, file_cookies)
@@ -850,6 +865,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_research_get = research_sub.add_parser("get", help="Get result")
     p_research_get.add_argument("chat_id")
     p_research_get.add_argument("--output", default=None)
+    p_research_get.add_argument(
+        "--format",
+        choices=("md", "json"),
+        default=None,
+        help="Output format (md default, json)",
+    )
 
     p_list = sub.add_parser("list", help="List chats")
     list_group = p_list.add_mutually_exclusive_group()
