@@ -76,6 +76,7 @@ class InitPayload(NamedTuple):
     upload_base_url: str | None
     rotation_settings: RotationSettings | None
     drive_api_key: str | None
+    is_viewer_logged_in: bool
 
 
 class InitSession(NamedTuple):
@@ -115,6 +116,10 @@ class InitSession(NamedTuple):
         Cookie rotation page URL and parameters from the init page config.
     drive_api_key: `str | None`
         Google Drive browser API key from the init page configuration.
+    is_viewer_logged_in: `bool`
+        Whether the init page was rendered for a signed-in viewer.
+        The web app uses this flag to decide whether viewer-only APIs such as
+        user preferences are available.
 
     """
 
@@ -137,6 +142,7 @@ class InitSession(NamedTuple):
     base_psid: str | None
     cache_key: str | None
     drive_api_key: str | None = None
+    is_viewer_logged_in: bool = False
 
 
 _DOMAIN_NAME = "google.com"
@@ -159,6 +165,7 @@ _PUSH_ID_RE = re.compile(r'"qKIAYe":\s*"((?:[^"\\]|\\.)*)"')
 _SERVER_TOKEN_RE = re.compile(r'"PI9WOb":\s*"((?:[^"\\]|\\.)*)"')
 _API_KEY_RE = re.compile(r'"d2zJAe":\s*"((?:[^"\\]|\\.)*)"')
 _DRIVE_API_KEY_RE = re.compile(r'\\?"ypY7lb\\?"\s*:\s*\\?"((?:[^"\\]|\\.)+?)\\?"')
+_VIEWER_LOGGED_IN_RE = re.compile(r'"Lz8rbb"\s*:\s*(true|false)')
 _CLIENT_PCTX_RE = re.compile(r'\\?"Ylro7b\\?"\s*:\s*\\?"((?:[^"\\]|\\.)+?)\\?"')
 _SKILL_PUSH_ID_RE = re.compile(r'\\?"45785737\\?"\s*:\s*\\?"(feeds/(?:[^"\\]|\\.)+?)\\?"')
 _SKILL_PUSH_FLAG_RE = re.compile(r'\\?"45785736\\?"\s*:\s*(true|false)')
@@ -454,6 +461,7 @@ def _extract_payload(response: Response) -> InitPayload | None:
     server_token = _SERVER_TOKEN_RE.search(text)
     api_key = _API_KEY_RE.search(text)
     drive_api_key = _DRIVE_API_KEY_RE.search(text)
+    viewer_logged_in = _VIEWER_LOGGED_IN_RE.search(text)
     client_pctx = _CLIENT_PCTX_RE.search(text)
     skill_push_id = _SKILL_PUSH_ID_RE.search(text)
     skill_push_flag = _SKILL_PUSH_FLAG_RE.search(text)
@@ -495,6 +503,7 @@ def _extract_payload(response: Response) -> InitPayload | None:
         upload_base_url=_unescape_value(upload_base.group(1)) if upload_base else None,
         rotation_settings=rotation_settings,
         drive_api_key=(_unescape_value(drive_api_key.group(1)) if drive_api_key else None),
+        is_viewer_logged_in=bool(viewer_logged_in and viewer_logged_in.group(1) == "true"),
     )
 
 

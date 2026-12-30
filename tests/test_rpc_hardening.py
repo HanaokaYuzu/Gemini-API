@@ -111,6 +111,7 @@ def _init_session(language: str = "vi") -> InitSession:
         cookie_source="Base cookies",
         base_psid="psid",
         cache_key=None,
+        is_viewer_logged_in=True,
     )
 
 
@@ -1293,6 +1294,15 @@ class TestSignInGuard(unittest.TestCase):
             exp_id=7,
         )
 
+    def test_init_payload_reads_viewer_logged_in_flag(self):
+        logged_in = _extract_payload(_response(text='"SNlM0e":"token" "Lz8rbb":true'))
+        guest = _extract_payload(_response(text='"SNlM0e":"token" "Lz8rbb":false'))
+
+        assert logged_in is not None
+        assert logged_in.is_viewer_logged_in is True
+        assert guest is not None
+        assert guest.is_viewer_logged_in is False
+
     def test_init_payload_uses_skill_push_fallback_when_flag_disabled(self):
         text = (
             '"SNlM0e":"token" '
@@ -2448,6 +2458,136 @@ class TestInitLifecycle(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(client.close(), timeout=2)
 
         assert order == ["refresh-finished", "save"]
+
+    async def test_init_rpc_matches_guest_viewer_gating(self):
+        client = GeminiClient()
+        calls: list[str] = []
+
+        async def fetch_user_status(_self: GeminiClient) -> None:
+            client.account_status = AccountStatus.UNAUTHENTICATED
+            calls.append("user_status")
+
+        def record(name: str) -> None:
+            calls.append(name)
+
+        with (
+            patch.object(GeminiClient, "_fetch_user_status", fetch_user_status),
+            patch.object(
+                GeminiClient, "_fetch_preferences", AsyncMock(side_effect=lambda: record("prefs"))
+            ) as prefs,
+            patch.object(
+                GeminiClient, "_sync_activity", AsyncMock(side_effect=lambda: record("activity"))
+            ) as activity,
+            patch.object(
+                GeminiClient,
+                "_fetch_recent_chats",
+                AsyncMock(side_effect=lambda: record("chats")),
+            ) as recent,
+            patch.object(
+                GeminiClient, "_fetch_abuse_status", AsyncMock(side_effect=lambda: record("abuse"))
+            ) as abuse,
+            patch.object(
+                GeminiClient, "_fetch_extra_quota", AsyncMock(side_effect=lambda: record("quota"))
+            ) as quota,
+        ):
+            await client._init_rpc()
+
+        assert calls == ["user_status", "quota", "abuse"]
+        prefs.assert_not_awaited()
+        activity.assert_not_awaited()
+        recent.assert_not_awaited()
+        abuse.assert_awaited_once()
+        quota.assert_awaited_once()
+
+    async def test_init_rpc_runs_signed_in_calls_after_status(self):
+        client = GeminiClient()
+        client._viewer_logged_in = True
+        calls: list[str] = []
+
+        async def fetch_user_status(_self: GeminiClient) -> None:
+            client.account_status = AccountStatus.AVAILABLE
+            calls.append("user_status")
+
+        def record(name: str) -> None:
+            calls.append(name)
+
+        with (
+            patch.object(GeminiClient, "_fetch_user_status", fetch_user_status),
+            patch.object(
+                GeminiClient, "_fetch_preferences", AsyncMock(side_effect=lambda: record("prefs"))
+            ),
+            patch.object(
+                GeminiClient, "_sync_activity", AsyncMock(side_effect=lambda: record("activity"))
+            ),
+            patch.object(
+                GeminiClient,
+                "_fetch_recent_chats",
+                AsyncMock(side_effect=lambda: record("chats")),
+            ),
+            patch.object(
+                GeminiClient, "_fetch_abuse_status", AsyncMock(side_effect=lambda: record("abuse"))
+            ),
+            patch.object(
+                GeminiClient, "_fetch_extra_quota", AsyncMock(side_effect=lambda: record("quota"))
+            ),
+        ):
+            await client._init_rpc()
+
+        assert calls == ["user_status", "prefs", "activity", "chats", "quota", "abuse"]
+
+    async def test_init_rpc_preferences_follow_viewer_logged_in_flag(self):
+        client = GeminiClient()
+        client._viewer_logged_in = True
+        calls: list[str] = []
+
+        async def fetch_user_status(_self: GeminiClient) -> None:
+            client.account_status = AccountStatus.ACCOUNT_REJECTED
+            calls.append("user_status")
+
+        def record(name: str) -> None:
+            calls.append(name)
+
+        with (
+            patch.object(GeminiClient, "_fetch_user_status", fetch_user_status),
+            patch.object(
+                GeminiClient, "_fetch_preferences", AsyncMock(side_effect=lambda: record("prefs"))
+            ) as prefs,
+            patch.object(
+                GeminiClient, "_sync_activity", AsyncMock(side_effect=lambda: record("activity"))
+            ) as activity,
+            patch.object(
+                GeminiClient,
+                "_fetch_recent_chats",
+                AsyncMock(side_effect=lambda: record("chats")),
+            ) as recent,
+            patch.object(
+                GeminiClient, "_fetch_abuse_status", AsyncMock(side_effect=lambda: record("abuse"))
+            ),
+            patch.object(
+                GeminiClient, "_fetch_extra_quota", AsyncMock(side_effect=lambda: record("quota"))
+            ),
+        ):
+            await client._init_rpc()
+
+        assert calls == ["user_status", "prefs", "quota", "abuse"]
+        prefs.assert_awaited_once()
+        activity.assert_not_awaited()
+        recent.assert_not_awaited()
+
+    async def test_fetch_abuse_status_tolerates_permission_denied(self):
+        client = GeminiClient()
+        response = _response(
+            text=json.dumps([["wrb.fr", GRPC.GET_ABUSE_STATUS, None, None, None, [7], "generic"]])
+        )
+        with patch.object(GeminiClient, "_batch_execute", AsyncMock(return_value=response)):
+            await client._fetch_abuse_status()
+
+        assert client.abuse_status == {
+            "is_clean": True,
+            "status_code": None,
+            "signal": None,
+        }
+        assert client.account_status == AccountStatus.AVAILABLE
 
     async def test_auth_error_from_access_token_marks_unauthenticated(self):
         client = GeminiClient(cookies="__Secure-1PSID=psid")

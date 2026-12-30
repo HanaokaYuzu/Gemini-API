@@ -79,6 +79,7 @@ def _init_session(
         cookie_source="Base cookies",
         base_psid=base_psid,
         cache_key=cache_key,
+        is_viewer_logged_in=True,
     )
 
 

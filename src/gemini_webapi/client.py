@@ -479,6 +479,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin, NotebookMixin):
         "_skills",  # From SkillMixin
         "_usage_info",
         "_usage_query_signature",
+        "_viewer_logged_in",
         "access_token",
         "account_status",
         "activity_task",
@@ -588,6 +589,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin, NotebookMixin):
         self._extra_quota: dict[str, Any] | None = None
         self._usage_info: dict[str, Any] | None = None
         self._usage_query_signature: str | None = None
+        self._viewer_logged_in: bool = False
         self.kwargs = kwargs
         self._base_psid: str | None = None
         self._cache_key: str | None = None
@@ -792,6 +794,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin, NotebookMixin):
                 init_session.client.timeout = timeout
                 self.client = init_session.client
                 self._cookie_source = init_session.cookie_source
+                self._viewer_logged_in = init_session.is_viewer_logged_in
                 self._cookies = clone_cookies(self.client.cookies)
                 self._cookie_snapshot = auth_base_values
                 if started_without_identity:
@@ -1142,12 +1145,13 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin, NotebookMixin):
 
     async def _init_rpc(self) -> None:
         """Send the initial RPC calls used during client initialization."""
-        # Request preferences before user status, then send the activity
-        # heartbeat, recent chats, feature quota, and abuse state.
-        await self._fetch_preferences()
+        # Mirror web gating: prefs need viewer login; activity/chats need AVAILABLE.
         await self._fetch_user_status()
-        await self._sync_activity()
-        await self._fetch_recent_chats()
+        if self._viewer_logged_in:
+            await self._fetch_preferences()
+        if self._check_account_status():
+            await self._sync_activity()
+            await self._fetch_recent_chats()
         await self._fetch_extra_quota()
         await self._fetch_abuse_status()
 
@@ -1273,7 +1277,19 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin, NotebookMixin):
             ]
         )
 
-        for part_body in self._parse_rpc_results(response.text, GRPC.GET_ABUSE_STATUS):
+        try:
+            bodies = list(self._parse_rpc_results(response.text, GRPC.GET_ABUSE_STATUS))
+        except APIError:
+            # Match AbuseApi: treat RPC failures as clean.
+            self._abuse_status = {
+                "is_clean": True,
+                "status_code": None,
+                "signal": None,
+            }
+            logger.info("Account abuse status: Clean (No flags detected).")
+            return
+
+        for part_body in bodies:
             abuse_info = get_nested_value(part_body, [1])
 
             if not abuse_info:
