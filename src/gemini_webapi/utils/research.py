@@ -3,17 +3,7 @@ from typing import Any
 from gemini_webapi.constants import Field
 
 from .citation import extract_citations
-from .parsing import get_field, get_nested_value, get_rich_content_field
-
-
-def _iter_nested(data: Any):
-    yield data
-    if isinstance(data, list):
-        for item in data:
-            yield from _iter_nested(item)
-    elif isinstance(data, dict):
-        for item in data.values():
-            yield from _iter_nested(item)
+from .parsing import get_field, get_nested_value, get_rich_content_field, iter_nested
 
 
 def _find_first_string(data: Any, *, exclude: set[str] | None = None) -> str | None:
@@ -21,25 +11,26 @@ def _find_first_string(data: Any, *, exclude: set[str] | None = None) -> str | N
     return next(
         (
             item
-            for item in _iter_nested(data)
+            for item in iter_nested(data)
             if isinstance(item, str) and item and item not in exclude
         ),
         None,
     )
 
 
-# Gemini sends this in the task id field of a research document instead of a real id
+# Gemini sends this placeholder in the research task id instead of a real id
 _TASK_ID_PLACEHOLDER = "agency-placeholder-task-id"
 
 
 def _extract_research_id(data: Any) -> str | None:
-    """Read the research task id from its field, or report that there is none.
+    """Read the research task id from the candidate attachment metadata.
 
-    The id belongs at `[30][0][3]` of a candidate, which Gemini fills with a placeholder
-    while the task has no real id. There is nowhere else to look: scanning the payload for
-    the first UUID-shaped string returns an id belonging to something else entirely, and a
-    report that merely discusses UUIDs is enough to poison it. `None` is the honest answer,
-    and callers handle it - completion is tracked through the conversation instead.
+    Gemini fills the slot with a placeholder while the task has no real id.
+    There is nowhere else to look: scanning the payload for the first
+    UUID-shaped string returns an id belonging to something else entirely, and
+    a report that merely discusses UUIDs is enough to poison it. ``None`` is the
+    honest answer, and callers handle it - completion is tracked through the
+    conversation instead.
     """
     task_id = get_nested_value(data, [30, 0, 3])
     if isinstance(task_id, str) and task_id and task_id != _TASK_ID_PLACEHOLDER:
@@ -54,8 +45,8 @@ def extract_deep_research_plan(
     """Extract the research plan a deep research turn proposes before starting.
 
     Gemini answers the opening prompt with a plan - a title, numbered steps and an ETA -
-    and waits for the next turn to confirm it. The plan is field 55 of the candidate's
-    rich content block, with 56 seen as an alternate.
+    and waits for the next turn to confirm it. The plan is stored in the candidate's
+    rich-content metadata, with an alternate layout also recognized.
 
     Parameters
     ----------
@@ -67,7 +58,7 @@ def extract_deep_research_plan(
     Returns
     -------
     `dict[str, Any] | None`
-        Plan fields ready for :class:`types.DeepResearchPlan`, or `None` if the turn
+        Plan values ready for :class:`types.DeepResearchPlan`, or `None` if the turn
         proposes no plan.
 
     """
@@ -108,24 +99,14 @@ def extract_deep_research_plan(
     if isinstance(modify_payload, list):
         modify_prompt = _find_first_string(modify_payload)
 
-    query = (
-        get_nested_value(payload, [1, 0, 2])
-        if isinstance(get_nested_value(payload, [1, 0, 2]), str)
-        else None
-    )
-    eta_text = (
-        get_nested_value(payload, [2]) if isinstance(get_nested_value(payload, [2]), str) else None
-    )
-    confirm_prompt = (
-        get_nested_value(payload, [3, 0])
-        if isinstance(get_nested_value(payload, [3, 0]), str)
-        else None
-    )
-    confirmation_url = (
-        get_nested_value(payload, [4, 0])
-        if isinstance(get_nested_value(payload, [4, 0]), str)
-        else None
-    )
+    query_value = get_nested_value(payload, [1, 0, 2])
+    query = query_value if isinstance(query_value, str) else None
+    eta_value = get_nested_value(payload, [2])
+    eta_text = eta_value if isinstance(eta_value, str) else None
+    confirm_value = get_nested_value(payload, [3, 0])
+    confirm_prompt = confirm_value if isinstance(confirm_value, str) else None
+    confirmation_url_value = get_nested_value(payload, [4, 0])
+    confirmation_url = confirmation_url_value if isinstance(confirmation_url_value, str) else None
     raw_state = get_rich_content_field(candidate_data, Field.RESEARCH_PLAN_STATE)
     if not isinstance(raw_state, int):
         raw_state = None
@@ -161,9 +142,9 @@ def extract_deep_research_document(candidate_data: list) -> dict[str, Any] | Non
     """Extract the immersive document a deep research turn attaches to its reply.
 
     The finished report is not part of the reply text - that is only a short notice, and
-    the artifact marker pointing at the document is stripped from it. The document sits at
-    `candidate_data[30][0]`, holding its id, title and the report body as markdown. The
-    body is empty while the research is still running.
+    the artifact marker pointing at the document is stripped from it. The document is
+    attached to the candidate's research metadata and holds its id, title and the report
+    body as markdown. The body is empty while the research is still running.
 
     Parameters
     ----------
@@ -181,22 +162,23 @@ def extract_deep_research_document(candidate_data: list) -> dict[str, Any] | Non
     if not isinstance(document, list):
         return None
 
-    # `[30]` is a generic attachment block: a turn answering with a YouTube card fills it
-    # too, with a null task id. Only a research document populates the task id at `[3]`,
-    # so that separates the two without depending on the body having arrived yet.
+    # The attachment block is generic: a turn answering with a YouTube card fills it
+    # too, with a null task id. Only a research document populates the task id, so that
+    # separates the two without depending on the body having arrived yet.
     if not get_nested_value(document, [3]):
         return None
 
     doc_id = get_nested_value(document, [0])
     title = get_nested_value(document, [2])
-    # [17, 0] mirrors the body; it is the fallback in case the primary field moves
+    # The alternate content location mirrors the body for compatibility if the primary
+    # location moves.
     content = get_nested_value(document, [4]) or get_nested_value(document, [17, 0]) or ""
 
     if not isinstance(content, str):
         content = ""
 
-    # A report publishes its citations inside the document, as field 43 of `[17][1]` or
-    # `[5]` - the same field number an ordinary grounded turn uses in its content block.
+    # A report publishes its citations inside the document sources, using the same
+    # citation metadata as an ordinary grounded turn.
     sources = extract_citations(
         get_field(get_nested_value(document, [17, 1]), Field.CITATIONS)
         or get_field(get_nested_value(document, [5]), Field.CITATIONS)

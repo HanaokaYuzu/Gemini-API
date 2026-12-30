@@ -16,6 +16,8 @@ class ChatInfo(BaseModel):
         Whether the chat is pinned in the user's account. Default is `False`.
     timestamp: `float`
         The modification timestamp of the chat, including seconds and nanoseconds.
+    notebook: `str | None`, optional
+        Notebook UUID if the chat belongs to a Notebook, otherwise `None`.
 
     """
 
@@ -23,15 +25,18 @@ class ChatInfo(BaseModel):
     title: str
     is_pinned: bool = False
     timestamp: float
+    notebook: str | None = None
 
     def __str__(self) -> str:
         pin = "[Pinned] " if self.is_pinned else ""
         title = self.title or f"Chat({self.cid})"
         dt = datetime.fromtimestamp(self.timestamp).strftime("%Y-%m-%d %H:%M:%S")
-        return f"{pin}{title} ({dt})"
+        notebook = f" [Notebook: {self.notebook}]" if self.notebook else ""
+        return f"{pin}{title}{notebook} ({dt})"
 
     def __repr__(self) -> str:
         return (
             f"ChatInfo(cid={self.cid!r}, title={self.title!r}, "
-            f"is_pinned={self.is_pinned!r}, timestamp={self.timestamp!r})"
+            f"is_pinned={self.is_pinned!r}, timestamp={self.timestamp!r}, "
+            f"notebook={self.notebook!r})"
         )

@@ -4,12 +4,16 @@ import re
 import reprlib
 from typing import Any
 
-import orjson as json
+import msgspec
+
+from gemini_webapi.constants import GENERATED_IMAGE_ID_RE
 
 from .logger import logger
 
-_LENGTH_MARKER_PATTERN = re.compile(r"(\d+)\n")
-_FLICKER_ESC_RE = re.compile(r"\\+[`*_~].*$")
+_XSSI_PREFIX = ")]}'"
+_LENGTH_MARKER_PATTERN = re.compile(r"([0-9]+)\n")
+# Avoid quadratic backtracking; matching semantics unchanged.
+_FLICKER_ESC_RE = re.compile(r"(?<!\\)\\+[`*_~].*$")
 
 
 def get_clean_text(s: str) -> str:
@@ -19,7 +23,13 @@ def get_clean_text(s: str) -> str:
 
     s = s.removesuffix("\n```")
 
-    return _FLICKER_ESC_RE.sub("", s)
+    first_backslash = s.find("\\")
+    if first_backslash < 0:
+        return s
+    match = _FLICKER_ESC_RE.search(s, first_backslash)
+    if match is None:
+        return s
+    return s[: match.start()] + s[match.end() :]
 
 
 def get_delta_by_fp_len(new_raw: str, last_sent_clean: str, is_final: bool) -> tuple[str, str]:
@@ -30,7 +40,7 @@ def get_delta_by_fp_len(new_raw: str, last_sent_clean: str, is_final: bool) -> t
     new_c = new_raw if is_final else get_clean_text(new_raw)
 
     if new_c.startswith(last_sent_clean):
-        return new_c[len(last_sent_clean) :], new_c
+        return new_c.removeprefix(last_sent_clean), new_c
 
     # Find the matching suffix to handle differences gracefully
     search_len = min(3000, max(1000, len(last_sent_clean)))
@@ -95,12 +105,12 @@ def get_nested_value(
 
 
 def get_sparse_bundle(container: Any) -> dict | None:
-    """The dict of sparse fields a JSPB array carries in its final slot.
+    """The dict of sparse entries a structured array carries in its final slot.
 
-    Low field numbers occupy their positional index, while sparse high-numbered fields are
-    collected into a dict keyed by the 1-based field number, so positional 86 appears as
-    key "87". That dict is always the array's last element, so its index moves with the
-    array's length - index 0 of a one-element block on a music turn, index 8 of a
+    Low-index entries occupy their positional index, while sparse high-index
+    entries are collected into a dict keyed by their 1-based index. That dict
+    is always the array's last element, so its index moves with the array's
+    length - index 0 of a one-element block on a music turn, index 8 of a
     nine-element block on a finished research turn - and cannot be anchored to.
     """
     if isinstance(container, list) and container and isinstance(container[-1], dict):
@@ -109,16 +119,16 @@ def get_sparse_bundle(container: Any) -> dict | None:
 
 
 def get_field(container: Any, index: int, default: Any = None) -> Any:
-    """Read field `index` of a JSPB array from whichever form carries it.
+    """Read entry `index` from whichever structured representation carries it.
 
     Checks the positional slot first, then the sparse bundle described in
-    :func:`get_sparse_bundle`. Only one of the two ever holds a given field.
+    :func:`get_sparse_bundle`. Only one of the two ever holds a given entry.
     """
     if not isinstance(container, list) or not container:
         return default
 
     value = container[index] if 0 <= index < len(container) else None
-    # A dict in that slot is the sparse bundle itself, not the field's value
+    # A dict in that slot is the sparse bundle itself, not the entry's value
     if value in (None, [], {}) or isinstance(value, dict):
         bundle = get_sparse_bundle(container)
         value = bundle.get(str(index + 1)) if bundle else None
@@ -127,8 +137,20 @@ def get_field(container: Any, index: int, default: Any = None) -> Any:
 
 
 def get_rich_content_field(candidate_data: Any, index: int, default: Any = None) -> Any:
-    """Read field `index` of a candidate's `[12]` rich content block."""
+    """Read an entry from a candidate's rich-content block."""
     return get_field(get_nested_value(candidate_data, [12]), index, default)
+
+
+def extract_generated_image_id(value: Any) -> str:
+    """Extract a generated-image content id from its legacy list or live string form."""
+    if isinstance(value, list):
+        return extract_generated_image_id(value[0]) if value else ""
+    if not isinstance(value, str):
+        return ""
+    if match := GENERATED_IMAGE_ID_RE.search(value):
+        return match.group(0)
+    stripped = value.strip().lstrip("<").rstrip(">").strip()
+    return stripped if stripped.startswith(("http://", "https://")) else ""
 
 
 class StreamingFrameParser:
@@ -197,8 +219,8 @@ class StreamingFrameParser:
                 continue
 
             try:
-                parsed = json.loads(chunk)
-            except json.JSONDecodeError:
+                parsed = msgspec.json.decode(chunk)
+            except msgspec.DecodeError:
                 logger.debug(
                     f"Failed to parse streaming frame with length {len(chunk)}. "
                     f"Frame content: {reprlib.repr(chunk)}"
@@ -228,12 +250,11 @@ class StreamingFrameParser:
         if self.prefix_checked:
             return
 
-        prefix = ")]}'"
-        if len(self.buffer) < len(prefix) and prefix.startswith(self.buffer):
+        if len(self.buffer) < len(_XSSI_PREFIX) and _XSSI_PREFIX.startswith(self.buffer):
             return
 
-        if self.buffer.startswith(prefix):
-            self.buffer = self.buffer[len(prefix) :].lstrip()
+        if self.buffer.startswith(_XSSI_PREFIX):
+            self.buffer = self.buffer.removeprefix(_XSSI_PREFIX).lstrip()
 
         self.prefix_checked = True
 
@@ -256,6 +277,9 @@ class StreamingFrameParser:
             return False
         length_val = match.group(1)
         self.expected_units = int(length_val)
+        # Google's length counts the newline after the marker as well as the
+        # trailing newline after the JSON payload, so the frame content starts
+        # at len(length_val), not after the matched newline.
         self.payload_start = len(length_val)
         self.scanned_chars = 0
         self.scanned_units = 0
@@ -268,7 +292,23 @@ class StreamingFrameParser:
 
         idx = self.payload_start + self.scanned_chars
         limit = len(self.buffer)
+        if idx >= limit or self.scanned_units >= self.expected_units:
+            return
 
+        remaining_units = self.expected_units - self.scanned_units
+        # First frame consumes at most remaining_units chars.
+        segment = self.buffer[idx : min(limit, idx + remaining_units)]
+        if segment.isascii():
+            units = len(segment)
+        else:
+            # UTF-16 units: BMP=1, non-BMP=2 (JS string length).
+            units = len(segment.encode("utf-16-le", "surrogatepass")) // 2
+        if units <= remaining_units:
+            self.scanned_chars += len(segment)
+            self.scanned_units += units
+            return
+
+        # Fallback for surrogate-pair boundaries.
         while self.scanned_units < self.expected_units and idx < limit:
             unit_count = 2 if ord(self.buffer[idx]) > 0xFFFF else 1
             if self.scanned_units + unit_count > self.expected_units:
@@ -278,32 +318,31 @@ class StreamingFrameParser:
             idx += 1
 
 
-def extract_json_from_response(text: str) -> list:
-    """Extract and normalize JSON content from a Google API response.
+def extract_json_payload_from_response(text: str) -> Any:
+    """Extract JSON content from a Google API response preserving its shape.
 
-    Length-prefixed responses are parsed through the same incremental frame
-    parser used by streaming code so frame parsing behavior stays centralized.
+    Handles anti-XSSI prefixes, length-prefixed frames, raw JSON, and NDJSON.
     """
     if not isinstance(text, str):
         raise TypeError(
             f"Input text is expected to be a string, got {type(text).__name__} instead."
         )
 
-    content = text
-    content = content.removeprefix(")]}'")
+    content = text.removeprefix(_XSSI_PREFIX)
     content = content.lstrip()
 
-    frame_parser = StreamingFrameParser()
-    result = frame_parser.feed(content)
-    result.extend(frame_parser.flush())
-    if result:
-        return result
+    if content and (content[0].isdigit() or content.startswith(_XSSI_PREFIX)):
+        frame_parser = StreamingFrameParser()
+        result = frame_parser.feed(content)
+        result.extend(frame_parser.flush())
+        if result:
+            return result
 
     # Extract the entire content if parsing by frames failed
     content_stripped = content.strip()
-    with contextlib.suppress(json.JSONDecodeError):
-        parsed = json.loads(content_stripped)
-        return parsed if isinstance(parsed, list) else [parsed]
+    with contextlib.suppress(msgspec.DecodeError):
+        return msgspec.json.decode(content_stripped)
+
     # Extract with NDJSON
     collected_lines = []
     for line in content_stripped.splitlines():
@@ -312,8 +351,8 @@ def extract_json_from_response(text: str) -> list:
             continue
 
         try:
-            parsed = json.loads(line)
-        except json.JSONDecodeError:
+            parsed = msgspec.json.decode(line)
+        except msgspec.DecodeError:
             continue
 
         if isinstance(parsed, list):
@@ -325,3 +364,24 @@ def extract_json_from_response(text: str) -> list:
         return collected_lines
 
     raise ValueError("Could not find a valid JSON object or array in the response.")
+
+
+def extract_json_from_response(text: str) -> list:
+    """Extract and normalize JSON content from a Google API response.
+
+    Length-prefixed responses are parsed through the same incremental frame
+    parser used by streaming code so frame parsing behavior stays centralized.
+    """
+    parsed = extract_json_payload_from_response(text)
+    return parsed if isinstance(parsed, list) else [parsed]
+
+
+def iter_nested(data: Any):
+    """Yield a value and every nested list value or dict value."""
+    yield data
+    if isinstance(data, list):
+        for item in data:
+            yield from iter_nested(item)
+    elif isinstance(data, dict):
+        for item in data.values():
+            yield from iter_nested(item)

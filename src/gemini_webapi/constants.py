@@ -1,29 +1,20 @@
 import re
 from enum import Enum, IntEnum, StrEnum
-from functools import cache
 
-import orjson as json
 from curl_cffi import CurlHttpVersion
 from curl_cffi.requests import BrowserTypeLiteral
-from loguru import logger
-
-STREAMING_FLAG_INDEX = 7
-GEM_FLAG_INDEX = 19
-TEMPORARY_CHAT_FLAG_INDEX = 45
 
 
 class Field(IntEnum):
-    """Field numbers inside Gemini's JSPB arrays.
+    """Identifiers for rich-content sections in Gemini responses.
 
-    A JSPB array addresses each field by position and collects sparse high-numbered fields
-    into a dict in its final slot, keyed by the field number + 1 - so field 86 appears
-    either at index 86 or under key "87". `utils.get_field` resolves both, so every read
-    goes through it by number rather than quoting a bundle key.
+    Response containers may store sections positionally or in sparse bundles.
+    ``utils.get_field`` resolves either representation by identifier so reads
+    do not depend on raw container offsets.
 
-    Numbering is per container. These are the fields of a candidate's rich content block
-    `[12]`, except `CITATIONS`, which carries citation groups in every container that has
-    them: a grounded reply's rich content block, and `[17][1]` / `[5]` of a research
-    document.
+    Identifiers are scoped per container. These identify sections of a
+    candidate's rich-content block; ``CITATIONS`` also appears in research
+    document source containers.
     """
 
     WEB_IMAGES = 1
@@ -37,53 +28,57 @@ class Field(IntEnum):
     MEDIA = 86
 
 
-BROWSER_TYPE: BrowserTypeLiteral = (
-    "chrome145"  # Default to chrome145 to avoid Device Bound Session Credentials
-)
+BROWSER_TYPE: BrowserTypeLiteral = "chrome"  # Although Chrome is the default, we need to use Firefox to obtain the cookies to prevent DBSC issues.
 
-CARD_CONTENT_RE = re.compile(r"^https?://googleusercontent\.com/card_content/\d+")
+CARD_CONTENT_RE = re.compile(r"^https?://googleusercontent\.com/card_content/[0-9]+")
 # Placeholder links Gemini leaves in reply text where a rendered attachment belongs. The
 # path can carry several segments - a web image search returns
 # `image_collection/image_retrieval/<id>` - which a single-segment pattern left behind.
-ARTIFACTS_RE = re.compile(r"https?://googleusercontent\.com/(?:\w+/)+\d+\n*")
-MODEL_PREFIX_RE = re.compile(r"^gemini-(?:\d+(?:\.\d+)?-)?")
+ARTIFACTS_RE = re.compile(
+    r"https?://googleusercontent\.com/(?:[A-Za-z0-9_-]+/)+[0-9]+(?:_[0-9]+)*\n*"
+)
+ATTACHMENT_IMAGE_TAG_RE = re.compile(
+    r"""<Image\b(?=(?:[^>"']|"[^"]*"|'[^']*')*\bsrc=["']image_generation_content/)"""
+    r"""(?:[^>"']|"[^"]*"|'[^']*')*?/>\n*"""
+)
+ATTACHMENT_IMAGE_TAG_PARTIAL_RE = re.compile(
+    r"""<Image\b(?=(?:[^>"']|"[^"]*"|'[^']*')*\bsrc=["']image_generation_content/)"""
+    r"""(?:[^>"']|"[^"]*"|'[^']*')*$"""
+)
+GENERATED_GIF_RE = re.compile(r"https?://googleusercontent\.com/generated_animated_image/[0-9]+")
+GENERATED_IMAGE_ID_RE = re.compile(
+    r"https?://googleusercontent\.com/image_generation_content/[0-9]+(?:_[0-9]+)?"
+)
+MODEL_PREFIX_RE = re.compile(r"^gemini-(?:[0-9]+(?:\.[0-9]+)?-)?")
 DEFAULT_METADATA = ["", "", "", None, None, None, None, None, None, ""]
-
-MODEL_HEADER_KEY = "x-goog-ext-525001261-jspb"
 
 DEFAULT_LANGUAGE = "en"
 DEFAULT_PUSH_ID = "feeds/mcudyrk2a4khkz"
+GEMINI_ORIGIN = "https://gemini.google.com"
+NOTEBOOK_URL_PREFIX = f"{GEMINI_ORIGIN}/notebook"
+GOOGLE_DOCS_URL_PREFIX = "https://docs.google.com/document/d"
+AUTHUSER_HEADER = "X-Goog-AuthUser"
 
 COOKIE_CACHE_PREFIX = ".cached_cookies_"
 COOKIE_CACHE_EXTENSION = ".json"
+BROWSER_COOKIE_CACHE_KEY = "browser_cookie3"
 COOKIE_1PSID = "__Secure-1PSID"
 COOKIE_1PSIDTS = "__Secure-1PSIDTS"
-
-# Gemini Flash Quota: Targeted at Gemini Flash & Flash Lite models
-GEMINI_FLASH_QUOTA_PAYLOAD = "[[[1,11],[2,11],[6,11]]]"
-
-# Gemini Advanced Quota: Targeted at Gemini Pro models & Extended Thinking level
-GEMINI_ADVANCED_QUOTA_PAYLOAD = "[[[1,4],[6,6],[1,15]]]"
-
-
-def build_model_header(
-    model_id: str, capacity_tail: str | int, model_number: int
-) -> dict[str, str]:
-    """Builds the complete HTTP header dictionary required for model selection."""
-    return {
-        MODEL_HEADER_KEY: f'[1,null,null,null,"{model_id}",null,null,0,[4,5,6,8],null,null,{capacity_tail}, null,null,{model_number}]',
-        "x-goog-ext-73010989-jspb": "[0]",
-        "x-goog-ext-73010990-jspb": "[0,0,0]",
-    }
 
 
 class Endpoint(StrEnum):
     GOOGLE = "https://www.google.com"
     INIT = "https://gemini.google.com/app"
-    GENERATE = "https://gemini.google.com/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate"
     ROTATE_COOKIES = "https://accounts.google.com/RotateCookies"
-    UPLOAD = "https://content-push.googleapis.com/upload"
+    ROTATE_COOKIES_PAGE = "https://accounts.google.com/RotateCookiesPage"
+    UPLOAD = "https://push.clients6.google.com/upload/"
+    SKILL_UPLOAD = "https://contribution.usercontent.google.com/upload"
     BATCH_EXEC = "https://gemini.google.com/_/BardChatUi/data/batchexecute"
+    DRIVE_UPLOAD = "https://clients6.google.com/upload/drive/v3/files"
+    USAGE_PAGE = "https://gemini.google.com/usage"
+    GRAPHQL_USAGE = (
+        "https://gemini.google.com/_/BardChatUi/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery"
+    )
 
 
 class GRPC(StrEnum):
@@ -98,13 +93,20 @@ class GRPC(StrEnum):
     MARK_LAST_CONVERSATION_TURN = "kOWVAe"
     GENERATE_HEADLINE = "ukz1Fe"
 
-    # Gem methods
-    LIST_BOTS = "CNgdBe"
-    CREATE_BOT = "oMH3Zd"
-    GET_BOT = "HcT8bb"
-    UPDATE_BOT_METADATA = "kHv0Vd"
-    DELETE_BOT = "UXcSJb"
-    DELETE_BOT_AND_CONVERSATIONS = "Nwkn9"
+    # Notebook methods
+    LIST_NOTEBOOKS = "CNgdBe"
+    GET_NOTEBOOK = "HcT8bb"
+    CREATE_NOTEBOOK = "oMH3Zd"
+    UPDATE_NOTEBOOK = "kHv0Vd"
+    DELETE_NOTEBOOK = "Nwkn9"
+    ADD_NOTEBOOK_SOURCE = "N85E0b"
+
+    # Skills methods
+    LIST_MANAGED_SKILLS = "cCSu7"
+    LIST_RECOMMENDED_SKILLS = "z11P6b"
+    ADD_RECOMMENDED_SKILL = "fqaGEc"
+    CREATE_OR_UPDATE_SKILL = "SMuXte"
+    DELETE_MANAGED_SKILL = "SL49ud"
 
     # Task & Research methods
     CREATE_TASK = "Jba3ib"
@@ -112,6 +114,32 @@ class GRPC(StrEnum):
     GET_ALL_TASKS = "XPSWpd"
     GET_TASKS_IN_CONVERSATION = "qWymEb"
     GET_CANDIDATES = "PCck7e"
+    # Tasks / Remy goal & onboarding methods
+    GET_REMY_GOAL = "mXV10b"
+    LIST_GOALS = "I4z33b"
+    GET_GOAL_DETAILS = "C3Ol1d"
+    LIST_REMY_GOALS = "GS7W1"
+    SEARCH_REMY_GOALS = "cf1Ioc"
+    DELETE_REMY_GOAL = "w4yNDb"
+    UPDATE_REMY_GOAL = "Dxg8ke"
+    DELETE_GOAL = "RhRiac"
+    UPDATE_GOAL = "j3YIue"
+    CREATE_REMY_SCHEDULE = "mDJkAd"
+    LIST_REMY_SCHEDULES = "Ey90Ac"
+    LIST_RECOMMENDED_REMY_SCHEDULES = "q2vb0"
+    READ_REMY_SCHEDULE = "Mfr55e"
+    UPDATE_REMY_SCHEDULE = "xrJXie"
+    DELETE_REMY_SCHEDULE = "CK9lTc"
+    MARK_TASKS_AS_READ = "k81mDb"
+    PAUSE_TASK = "DH63Df"
+    RESUME_TASK = "uFEB7"
+    UPDATE_TASK = "HRoTod"
+    GET_PENDING_ONBOARDING_STEPS = "UQJUK"
+    ACCEPT_TERMS_OF_SERVICE = "UVb0T"
+    GET_TERMS_OF_SERVICE_VERSION = "F6qrid"
+    LIST_REGISTERED_DEVICES = "jhFLFf"
+    LIST_PERMISSIONS = "eCfoKd"
+    WEB_REPORT_CLIENT_PRESENCE = "Z6Hbd"
     LIST_DISCOVERY_CARDS = "ku4Jyf"
     GET_DISCOVERY_CARD = "oApPWc"
     LIST_DISCOVERY_BANNERS = "Te6DCf"
@@ -129,21 +157,23 @@ class GRPC(StrEnum):
 
     # User & System methods
     GET_USER_STATUS = "otAQ7b"
-    CHECK_GEMINI_QUOTA = "qpEbW"
     CHECK_QUOTA = "aPya6c"
     DOWNLOAD_GENERATED_IMAGE = "c8o8Fe"
+    EDIT_GENERATED_IMAGE = "D3d6bb"
     GET_ABUSE_STATUS = "GPRiHf"
     UPDATE_USER_PREFERENCES = "L5adhe"
     READ_USER_PREFERENCES = "ESY5D"
     CONTINUE_SHARED_CONVERSATION = "ra9Swb"
-    GET_USAGE_INFO = "jSf9Qc"
 
 
 # Header sets are built here rather than inline in `Headers` so that every enum
 # member is a plain reference, keeping them recognizable as members to linters
+_REFERER_ONLY_HEADERS = {
+    "Referer": f"{GEMINI_ORIGIN}/",
+}
 _REFERER_HEADERS = {
-    "Origin": "https://gemini.google.com",
-    "Referer": "https://gemini.google.com/",
+    "Origin": GEMINI_ORIGIN,
+    **_REFERER_ONLY_HEADERS,
 }
 _SAME_DOMAIN_HEADERS = {
     "X-Same-Domain": "1",
@@ -152,115 +182,47 @@ _GEMINI_HEADERS = {
     "Content-Type": "application/x-www-form-urlencoded;charset=utf-8",
     **_REFERER_HEADERS,
 }
+_USAGE_HEADERS = {
+    "Accept": "application/json",
+    "Sec-Fetch-Mode": "cors",
+    **_REFERER_ONLY_HEADERS,
+}
+_ROTATE_COOKIES_PAGE_HEADERS = {
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/jxl,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
+    **_REFERER_ONLY_HEADERS,
+    "Sec-Fetch-Dest": "iframe",
+    "Sec-Fetch-Mode": "navigate",
+    "Sec-Fetch-Site": "same-site",
+    "Upgrade-Insecure-Requests": "1",
+}
 _ROTATE_COOKIES_HEADERS = {
+    "Accept": "*/*",
+    "Cache-Control": "no-cache",
     "Content-Type": "application/json",
     "Origin": "https://accounts.google.com",
+    "Pragma": "no-cache",
+    "Sec-Fetch-Dest": "empty",
+    "Sec-Fetch-Mode": "same-origin",
+    "Sec-Fetch-Site": "same-origin",
 }
 _UPLOAD_HEADERS = {"X-Tenant-Id": "bard-storage"}
-_BATCH_EXEC_HEADERS = {
-    MODEL_HEADER_KEY: "[1,null,null,null,null,null,null,null,[4,5,6,8],null,null,null,null,null,null,null]",
-    "x-goog-ext-73010989-jspb": "[0]",
+_DRIVE_UPLOAD_HEADERS = {
+    **_REFERER_HEADERS,
+    "Accept": "*/*",
+    "X-Requested-With": "XMLHttpRequest",
 }
 
 
 class Headers(Enum):
     REFERER = _REFERER_HEADERS
+    REFERER_ONLY = _REFERER_ONLY_HEADERS
     SAME_DOMAIN = _SAME_DOMAIN_HEADERS
     GEMINI = _GEMINI_HEADERS
+    USAGE = _USAGE_HEADERS
+    ROTATE_COOKIES_PAGE = _ROTATE_COOKIES_PAGE_HEADERS
     ROTATE_COOKIES = _ROTATE_COOKIES_HEADERS
     UPLOAD = _UPLOAD_HEADERS
-    BATCH_EXEC = _BATCH_EXEC_HEADERS
-
-
-@cache
-def warn_deprecated_model(usage: str) -> None:
-    """Log the :class:`Model` deprecation, once per call site."""
-    logger.warning(
-        f"{usage} relies on the deprecated `Model` enum, which will be removed. Pass a model name "
-        "string instead: models are discovered per account at runtime, so the values hardcoded "
-        "here go stale whenever Google renames, renumbers or retiers a model."
-    )
-
-
-class Model(Enum):
-    """Deprecated, pending removal. Pass a model name string, or an :class:`AvailableModel`.
-
-    Model identity is discovered per account at initialization, which keeps names, ids and tier
-    capacity current without a library release. These members cannot: their ids go stale, and the
-    `PLUS_`/`ADVANCED_` variants ask the caller to know their own account tier - the same value
-    :meth:`gemini_webapi.types.AvailableModel.compute_capacity` reads from the account itself.
-
-    Nothing in this library resolves models through the enum. A member passed to
-    `generate_content` is still mapped onto the account's equivalent model, with a warning; that
-    compatibility shim is all that remains.
-    """
-
-    UNSPECIFIED = ("unspecified", {}, False)
-    BASIC_PRO = (
-        "gemini-pro",
-        build_model_header("9d8ca3786ebdfbea", 1, 3),
-        False,
-    )
-    BASIC_FLASH = (
-        "gemini-flash",
-        build_model_header("fbb127bbb056c959", 1, 1),
-        False,
-    )
-    BASIC_LITE = (
-        "gemini-flash-lite",
-        build_model_header("cf41b0e0dd7d53e5", 1, 6),
-        False,
-    )
-    PLUS_PRO = (
-        "gemini-pro-plus",
-        build_model_header("e6fa609c3fa255c0", 4, 3),
-        True,
-    )
-    PLUS_FLASH = (
-        "gemini-flash-plus",
-        build_model_header("56fdd199312815e2", 4, 1),
-        True,
-    )
-    PLUS_LITE = (
-        "gemini-flash-lite-plus",
-        build_model_header("8c46e95b1a07cecc", 4, 6),
-        True,
-    )
-    ADVANCED_PRO = (
-        "gemini-pro-advanced",
-        build_model_header("e6fa609c3fa255c0", 2, 3),
-        True,
-    )
-    ADVANCED_FLASH = (
-        "gemini-flash-advanced",
-        build_model_header("56fdd199312815e2", 2, 1),
-        True,
-    )
-    ADVANCED_LITE = (
-        "gemini-flash-lite-advanced",
-        build_model_header("8c46e95b1a07cecc", 2, 6),
-        True,
-    )
-
-    def __init__(self, name, header, advanced_only):
-        self.model_name = name
-        self.model_header = header
-        self.advanced_only = advanced_only
-
-    @property
-    def model_id(self) -> str:
-        """Extract the internal model_id from the model_header."""
-        header_value = self.model_header.get(MODEL_HEADER_KEY)
-        if not header_value:
-            return ""
-
-        try:
-            from .utils.parsing import get_nested_value
-
-            parsed = json.loads(header_value)
-            return get_nested_value(parsed, [4], "")
-        except json.JSONDecodeError:
-            return ""
+    DRIVE_UPLOAD = _DRIVE_UPLOAD_HEADERS
 
 
 class AccountStatus(IntEnum):
@@ -272,7 +234,7 @@ class AccountStatus(IntEnum):
 
     ACCESS_TEMPORARILY_UNAVAILABLE = (
         1014,
-        "Access is restricted, possibly due to regional or temporary session issues.",
+        "Account status could not be retrieved due to a temporary session or server issue.",
     )
 
     UNAUTHENTICATED = (
@@ -293,11 +255,6 @@ class AccountStatus(IntEnum):
     TOS_PENDING = (
         1040,
         "You need to accept the latest Terms of Service to continue.",
-    )
-
-    TOS_OUT_OF_DATE = (
-        1042,
-        "Terms of Service are out of date; please accept the new ones.",
     )
 
     ACCOUNT_REJECTED_BY_GUARDIAN = (
@@ -346,15 +303,118 @@ class AccountStatus(IntEnum):
 
 
 class ErrorCode(IntEnum):
-    """Known error codes returned from server."""
+    """Known error codes returned from server, matching the live web error map."""
 
-    TEMPORARY_ERROR_1013 = (
-        1013  # Randomly raised when generating with certain models, but disappears soon after
-    )
-    USAGE_LIMIT_EXCEEDED = 1037
-    MODEL_INCONSISTENT = 1050
-    MODEL_HEADER_INVALID = 1052
-    IP_TEMPORARILY_BLOCKED = 1060
+    CANCELLED = 1001
+    UNKNOWN = 1002
+    INVALID_ARGUMENT = 1003
+    DEADLINE_EXCEEDED = 1004
+    NOT_FOUND = 1005
+    ALREADY_EXISTS = 1006
+    PERMISSION_DENIED = 1007
+    RESOURCE_EXHAUSTED = 1008
+    FAILED_PRECONDITION = 1009
+    ABORTED = 1010
+    OUT_OF_RANGE = 1011
+    UNIMPLEMENTED = 1012
+    INTERNAL = 1013
+    UNAVAILABLE = 1014
+    DATA_LOSS = 1015
+    UNAUTHENTICATED = 1016
+    USER_OUT_OF_AGENT_MODE_QUOTA = 1023
+    USER_OUT_OF_GENERATION_QUOTA = 1030
+    USER_OUT_OF_STORAGE_QUOTA = 1031
+    USER_OUT_OF_DRIVE_QUOTA = 1032
+    NOT_AVAILABLE_UNTRUSTED = 1033
+    NOT_AVAILABLE_FOR_SUPERVISED_ACCOUNT = 1034
+    NOT_AVAILABLE_FOR_MINOR = 1035
+    USER_OUT_OF_FILE_UPLOAD_GENERATION_QUOTA = 1036
+    USER_OUT_OF_THINKING_PROMPT_QUOTA = 1037
+    TOS_NOT_ACCEPTED = 1040
+    REQUIRES_ACTIVITY_ON = 1041
+    REQUIRES_ADVANCED = 1042
+    REQUIRES_ACTIVITY_OFF = 1043
+    REQUIRES_DMA52 = 1044
+    MISMATCHED_BARD_MODE = 1050
+    MODEL_HEADER_INVALID = 1052  # Handled numerically by live web; no string name in its map
+    USER_OUT_OF_VIDEO_GENERATION_QUOTA = 1053
+    NOT_AVAILABLE_FOR_SUPERVISED_ACCOUNT_GUARDIAN_PERMISSION_REVOKED = 1054
+    USER_OUT_OF_STRUCTURED_THINKING_PROMPT_QUOTA = 1055
+    USER_OUT_OF_IMAGE_GENERATION_QUOTA = 1056
+    NOT_AVAILABLE_FOR_SUPERVISED_ACCOUNT_GUARDIAN_APPROVAL_REQUIRED = 1057
+    NOT_AVAILABLE_IN_LOCATION = 1060
+    NOT_AVAILABLE_FOR_ACCOUNT = 1061
+    NOT_AVAILABLE_FOR_DASHER = 1062
+    NOT_AVAILABLE_FOR_DASHER_SAA_OFF = 1063
+    NOT_AVAILABLE_FOR_DASHER_ENTERPRISE = 1064
+    NOT_AVAILABLE_FOR_HIPAA_USER = 1065
+    USER_OUT_OF_UI_GENERATION_QUOTA = 1068
+    USER_OUT_OF_FAST_DYNAMIC_THINKING_PROMPT_QUOTA = 1069
+    NOT_AVAILABLE_FOR_DASHER_CAA = 1070
+    USER_OUT_OF_CONVERSATION_IMPORT_QUOTA = 1071
+    USER_OUT_OF_ROBIN_AUTOMATION_QUOTA = 1075
+    AGENCY_INTERNAL_CHANNEL_ERROR = 1076
+    USER_OUT_OF_QUERIES_QUOTA = 1087
+    OVERLOADED_TOO_MANY_RETRIES = 1088
+    NO_SPEECH_RECOGNITION_RESULT = 1090
+    USER_OUT_OF_DEVICE_ASSISTANCE_QUOTA = 1093
+    USER_OUT_OF_LIVE_TRANSLATION_QUOTA = 1094
+    BAS_THROTTLE_OVER_LIMIT = 1095
+    FOOTPRINTS_SERVICE_INTERNAL = 1096
+    REQUESTED_PARENT_ID_NOT_IN_HISTORY = 1097
+    ALS_SERVICE_INTERNAL = 1099
+    CONTRIBUTION_SERVICE_INTERNAL = 1100
+    AGENCY_PROTOCOL_ERROR = 1122
+    TPU_OVERLOAD = 1155
+    INVALID_REQUEST_ID = 1156
+    INVALID_RESPONSE_ID = 1157
+    BARD_FE_THROTTLE_OVER_LIMIT = 1159
+    USER_OUT_OF_REAL_TIME_AMBIENT_TRANSLATION_QUOTA = 1161
+    BARD_TOOL_SERVICE_INTERNAL = 1162
+    REMY_TEMPORARILY_DISABLED = 1171
+    USER_OUT_OF_REMY_QUOTA = 1173
+    AGENCY_SESSION_EXPIRED = 1174
+    RECONNECT_SESSION_UNKNOWN = 1181
+    AGENCY_CONNECTION_FAILED = 1185
+    GEMINI_QUOTA_SERVICE_INTERNAL = 1186
+    RECONNECT_TURN_ALREADY_EXISTS = 1196
+    UNMAPPED_PIVOT_REASON_ERROR = 1207
+    PLANNER_FAILED_TO_HANDLE_SUB_AGENT_ERROR = 1208
+    PLANNER_EXECUTION_ERROR = 1209
+    BEYOND_GENERATE_CONTENT_ERROR = 1211
+    NOT_AVAILABLE_FOR_SUPERVISED_ACCOUNT_DAILY_LIMIT_REACHED = 1214
+    BROWSER_CONTEXT_PAGE_CONTENT_TOO_DEEP = 1221
+    BLUEDOG_TURN_ALREADY_COMPLETED = 1281
+    REMY_BROWSER_AGENT_FAILED = 1285
+
+
+# Quota failures all use the same user-facing recovery path:
+# the server returns a BardErrorInfo with a code and (usually) a next-reset
+# timestamp, and the frontend shows the daily-limit / quota dialog with the
+# reset time. Keep every quota code here so new ones are classified correctly.
+QUOTA_ERROR_CODES = frozenset(
+    {
+        ErrorCode.USER_OUT_OF_AGENT_MODE_QUOTA,
+        ErrorCode.USER_OUT_OF_GENERATION_QUOTA,
+        ErrorCode.USER_OUT_OF_STORAGE_QUOTA,
+        ErrorCode.USER_OUT_OF_DRIVE_QUOTA,
+        ErrorCode.USER_OUT_OF_FILE_UPLOAD_GENERATION_QUOTA,
+        ErrorCode.USER_OUT_OF_THINKING_PROMPT_QUOTA,
+        ErrorCode.USER_OUT_OF_VIDEO_GENERATION_QUOTA,
+        ErrorCode.USER_OUT_OF_STRUCTURED_THINKING_PROMPT_QUOTA,
+        ErrorCode.USER_OUT_OF_IMAGE_GENERATION_QUOTA,
+        ErrorCode.USER_OUT_OF_UI_GENERATION_QUOTA,
+        ErrorCode.USER_OUT_OF_FAST_DYNAMIC_THINKING_PROMPT_QUOTA,
+        ErrorCode.USER_OUT_OF_CONVERSATION_IMPORT_QUOTA,
+        ErrorCode.USER_OUT_OF_ROBIN_AUTOMATION_QUOTA,
+        ErrorCode.USER_OUT_OF_QUERIES_QUOTA,
+        ErrorCode.USER_OUT_OF_DEVICE_ASSISTANCE_QUOTA,
+        ErrorCode.USER_OUT_OF_LIVE_TRANSLATION_QUOTA,
+        ErrorCode.USER_OUT_OF_REAL_TIME_AMBIENT_TRANSLATION_QUOTA,
+        ErrorCode.USER_OUT_OF_REMY_QUOTA,
+        ErrorCode.NOT_AVAILABLE_FOR_SUPERVISED_ACCOUNT_DAILY_LIMIT_REACHED,
+    }
+)
 
 
 def format_http_version(version_int: int) -> str:

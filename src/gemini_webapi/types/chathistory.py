@@ -22,6 +22,7 @@ class ChatTurn(BaseModel):
     role: str
     text: str
     model_output: ModelOutput | None = None
+    model_id: str | None = None
 
     def __str__(self) -> str:
         return f"{self.role.upper()}: {shorten(self.text, width=100)}"
@@ -39,14 +40,17 @@ class ChatHistory(BaseModel):
         Chat ID.
     turns: `list[ChatTurn]`
         The list of messages in the conversation.
+    notebook: `str | None`, optional
+        Notebook UUID if the conversation belongs to a Notebook, otherwise `None`.
 
     """
 
     cid: str
     turns: list[ChatTurn]
+    notebook: str | None = None
 
     def __str__(self) -> str:
-        return f"ChatHistory(cid={self.cid!r})"
+        return f"ChatHistory(cid={self.cid!r}, notebook={self.notebook!r})"
 
     def __repr__(self) -> str:
-        return f"ChatHistory(cid={self.cid!r}, turns={self.turns!r})"
+        return f"ChatHistory(cid={self.cid!r}, turns={self.turns!r}, notebook={self.notebook!r})"

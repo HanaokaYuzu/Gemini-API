@@ -1,3 +1,5 @@
+from pathlib import Path
+
 from pydantic import BaseModel
 
 from .modeloutput import ModelOutput
@@ -37,3 +39,23 @@ class DeepResearchResult(BaseModel):
         if doc := self.document:
             return doc.content
         return self.final_output.text if self.final_output else ""
+
+    def export(self, path: str | Path, format: str | None = None) -> str:
+        """Export the finished report document to a file.
+
+        Parameters
+        ----------
+        path: `str | Path`
+            Destination file path.
+        format: `str`, optional
+            ``"md"`` or ``"json"``. Inferred from the path suffix when omitted.
+
+        Returns
+        -------
+        `str`
+            Absolute path of the written file.
+        """
+        document = self.document
+        if document is None:
+            raise ValueError("Deep research result has no finished report to export.")
+        return document.export(path, format=format)

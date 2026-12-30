@@ -1,5 +1,5 @@
 import importlib.util
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 from http.cookiejar import CookieJar
 
 from .logger import logger
@@ -36,17 +36,20 @@ def load_browser_cookies(domain_name: str = "", verbose: bool = False) -> dict:
             )
         return {}
 
+    # Firefox/LibreWolf and Safari cookies are not bound to Chrome's Device
+    # Bound Session Credentials (DBSC) and can still be rotated through
+    # RotateCookies; try them before Chromium-based profiles.
     browser_fns = [
-        bc3.chrome,
-        bc3.chromium,
-        bc3.opera,
-        bc3.opera_gx,
-        bc3.brave,
-        bc3.edge,
-        bc3.vivaldi,
         bc3.firefox,
         bc3.librewolf,
         bc3.safari,
+        bc3.chrome,
+        bc3.chromium,
+        bc3.brave,
+        bc3.edge,
+        bc3.opera,
+        bc3.opera_gx,
+        bc3.vivaldi,
     ]
 
     cookies = {}
@@ -85,7 +88,9 @@ def load_browser_cookies(domain_name: str = "", verbose: bool = False) -> dict:
 
     with ThreadPoolExecutor(max_workers=len(browser_fns)) as executor:
         futures = [executor.submit(fetch_cookies, fn) for fn in browser_fns]
-        for future in as_completed(futures):
+        # Collect in the priority order above instead of completion order so
+        # Firefox cookies are selected first when several browsers have a session.
+        for future in futures:
             result = future.result()
             if result:
                 browser_name, cookie_dict = result
